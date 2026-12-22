@@ -466,10 +466,13 @@ fn split_tts_chunks(spoken: &str) -> Vec<String> {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        let next_is_space = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
-        let piece_len = i + 1 - start;
-        let rem_len = bytes.len().saturating_sub(i + 1);
-        let is_sentence_end = matches!(b, b'.' | b'!' | b'?') && next_is_space && piece_len >= 28;
+        let ch = trimmed[i..].chars().next().unwrap();
+        // where this letter ends: the Hindi ones are three bytes long
+        let end = i + ch.len_utf8();
+        let next_is_space = end == bytes.len() || bytes[end].is_ascii_whitespace();
+        let piece_len = end - start;
+        let rem_len = bytes.len() - end;
+        let is_sentence_end = matches!(ch, '.' | '!' | '?' | '।') && next_is_space && piece_len >= 28;
         // Split an overly long opening clause (>95 chars without sentence punctuation) at a comma/semicolon
         // so the first audio chunk starts playing fast while later chunks synthesize in parallel.
         let ahead = &trimmed[start..];
@@ -486,19 +489,18 @@ fn split_tts_chunks(spoken: &str) -> Vec<String> {
             && ahead.len() > 95
             && !near_sentence_end;
         if is_sentence_end || is_long_first_clause {
-            let seg = trimmed[start..=i].trim();
+            let seg = trimmed[start..end].trim();
             if !seg.is_empty() {
                 parts.push(seg.to_string());
             }
-            start = i + 1;
+            start = end;
             while start < bytes.len() && bytes[start].is_ascii_whitespace() {
                 start += 1;
             }
             i = start;
             continue;
         }
-        let ch = trimmed[i..].chars().next().unwrap();
-        i += ch.len_utf8();
+        i = end;
     }
     if start < trimmed.len() {
         let rem = trimmed[start..].trim();
@@ -1617,6 +1619,8 @@ mod tests {
     #[test]
     fn test_split_tts_chunks_pipelines_long_replies() {
         assert_eq!(split_tts_chunks("Your phone is connected."), vec!["Your phone is connected."]);
+        let hindi = split_tts_chunks("बिल्ली शिकार के लिए ताकत बचाती है। इसलिए वह दिन भर सोती है, भाई।");
+        assert_eq!(hindi, vec!["बिल्ली शिकार के लिए ताकत बचाती है।", "इसलिए वह दिन भर सोती है, भाई।"]);
         let two = split_tts_chunks(
             "Coming up on Wednesday, December 23, you have Hazarat Ali's Birthday. Next is Christmas Eve on December 24."
         );

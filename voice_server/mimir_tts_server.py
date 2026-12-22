@@ -8,6 +8,7 @@ import ctypes.wintypes
 import gc
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -55,6 +56,22 @@ from rvc_lib.models import SynthesizerTrnMs768NSFsid
 from rvc_lib.rmvpe import E2E, MelSpectrogram
 
 
+VOICE = "bm_lewis"
+# Read by the English voice, Hindi is hard to follow. Measured on 22 Dec with Whisper listening in Hindi to nine
+# sentences: bm_lewis 30-38% of the letters wrong, this mix 11% (much of it spelling); index_rate 0.3 instead of 0.78, as
+# the index holds English sounds only.
+HINDI_VOICE = "bm_george,am_adam"
+HINDI_INDEX_RATE = 0.3
+HINDI = re.compile("[\u0900-\u097f]")
+
+
+def hindi_text(text: str) -> str:
+    """The Hindi full stop as the one Kokoro knows, and nothing the voice would read out by name (emoji)."""
+    text = re.sub("\\s*[\u0964\u0965]", ".", text)
+    text = re.sub("[^\u0900-\u097f\u0020-\u007e\u00c0-\u024f\u200c\u200d]", " ", text)
+    return " ".join(text.split())
+
+
 def _trim_working_set() -> None:
     """Release cold init/model pages from Windows physical working set without hurting latency."""
     if os.name != "nt":
@@ -89,6 +106,12 @@ class MimirVoiceEngine:
         t0 = time.time()
         print(f"[MimirTTS] Initializing on {self.device} (half={self.is_half})...", flush=True)
         self.pipe = KPipeline(lang_code="b", device=self.device, repo_id="hexgrad/Kokoro-82M")
+        # the same model with Hindi pronunciation
+        try:
+            self.hindi_pipe = KPipeline(lang_code="h", model=self.pipe.model, repo_id="hexgrad/Kokoro-82M")
+        except Exception as e:  # noqa: BLE001
+            self.hindi_pipe = None
+            print(f"[MimirTTS] No Hindi pronunciation: {type(e).__name__}: {e}", flush=True)
 
         self.hubert = HubertModel.from_pretrained("lengyue233/content-vec-best").to(self.device).eval()
         if self.is_half:
@@ -161,11 +184,14 @@ class MimirVoiceEngine:
 
     def synthesize(self, text: str, f0_up_key: int = -1, index_rate: float = 0.78, speed: float = 0.96) -> bytes:
         text = text.strip()
+        pipe, voice = self.pipe, VOICE
+        if self.hindi_pipe is not None and HINDI.search(text):
+            pipe, voice, text, index_rate = self.hindi_pipe, HINDI_VOICE, hindi_text(text), HINDI_INDEX_RATE
         if not text:
             return b""
         with self.lock:
             with torch.inference_mode():
-                chunks = [audio for _, _, audio in self.pipe(text, voice="bm_lewis", speed=speed)]
+                chunks = [audio for _, _, audio in pipe(text, voice=voice, speed=speed)]
             if not chunks:
                 return b""
             audio_in = np.concatenate(chunks).astype(np.float32)
