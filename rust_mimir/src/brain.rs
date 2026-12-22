@@ -84,7 +84,8 @@ const CHAT_MODELS: [&str; 3] = [VISION_MODEL, "openai/gpt-oss-120b", "openai/gpt
 const HINDI_MODELS: [&str; 3] = ["openai/gpt-oss-120b", VISION_MODEL, "openai/gpt-oss-20b"];
 /// The voice says Hindi right only from Hindi letters: in Latin ones it reads them as English words.
 const HINDI_RULE: &str = "HINDI: when he asks for Hindi or talks Hindi, answer in correct, simple, everyday Hindi written only in \
-Devanagari letters (English words too: फ़ोन; numbers as words), never in Latin letters, because your voice can say it right only that way. \
+Devanagari letters (English words too: फ़ोन), never in Latin letters, because your voice can say it right only that way. \
+Write every number in English digits (25.9, 7:30, 5 मिनट), never as a Hindi word and never in Hindi digits. \
 Say भाई there instead of 'lad'.";
 const HINDI_CHAT: &str = "In Hindi say two short sentences with common words, no brackets: the first really answers what he asked, the \
 second may be a light joke. After an answer in Hindi, stay in Hindi only while he asks more about it.";
@@ -3454,6 +3455,26 @@ fn wants_hindi(text: &str) -> bool {
         })
 }
 
+/// "₹1,500" -> "1,500 rupees", "₹5 lakh" -> "5 lakh rupees": the voice reads the sign where it stands, before the number.
+fn amounts(text: &str, rupees: &str) -> String {
+    let mut parts = text.split('₹');
+    let mut out = parts.next().unwrap_or("").to_string();
+    for part in parts {
+        let part = part.trim_start();
+        let digits = part.find(|c: char| !c.is_ascii_digit() && c != ',' && c != '.').unwrap_or(part.len());
+        let mut end = part[..digits].trim_end_matches([',', '.']).len();
+        let next = part[end..].trim_start();
+        let scales = ["lakh", "crore", "thousand", "million", "billion", "लाख", "करोड", "करो\u{95c}", "हजार", "हज\u{93c}ार", "ह\u{95b}ार"];
+        if end > 0 && scales.iter().any(|w| next.starts_with(w)) {
+            let word = next.find(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || c == '।').unwrap_or(next.len());
+            end = part.len() - next.len() + word;
+        }
+        let gap = if part[end..].starts_with(|c: char| c.is_ascii_punctuation() || c == '।') { "" } else { " " };
+        out += &format!(" {} {}{}{}", &part[..end], rupees, gap, &part[end..]);
+    }
+    out
+}
+
 fn clean_reply(s: &str) -> String {
     let mut out = s.to_string();
     while let (Some(a), Some(b)) = (out.find("<think>"), out.find("</think>")) {
@@ -3464,11 +3485,13 @@ fn clean_reply(s: &str) -> String {
         }
     }
     if in_hindi_letters(&out) {
-        out = out.replace('₹', " रुपये ").replace("°C", " डिग्री").replace('%', " प्रतिशत");
+        // English numbers in Hindi too: the pill shows them, and hindi_numbers.py in the voice server says them in English
+        out = out.chars().map(|c| if ('०'..='९').contains(&c) { (b'0' + (c as u32 - '०' as u32) as u8) as char } else { c }).collect();
+        out = amounts(&out, "रुपये").replace("°C", " डिग्री").replace("°F", " डिग्री फ़ारेनहाइट").replace('%', " प्रतिशत");
     }
-    out.replace("**", "")
+    amounts(&out, "rupees")
+        .replace("**", "")
         .replace('`', "")
-        .replace('₹', " rupees")
         .replace("°C", " degrees Celsius")
         .replace('%', " percent")
         .split_whitespace()
@@ -3506,14 +3529,22 @@ mod press_confirm_tests {
         }
         assert_eq!(clean_reply("बैटरी 58% है, **भाई**।"), "बैटरी 58 प्रतिशत है, भाई।");
         assert_eq!(clean_reply("It's 58%."), "It's 58 percent.");
+        // he wants English numbers, also in Hindi
+        assert_eq!(clean_reply("तापमान २५.९°C और नमी २९% रहेगी।"), "तापमान 25.9 डिग्री और नमी 29 प्रतिशत रहेगी।");
+        assert_eq!(clean_reply("बुखार १०१°F है।"), "बुखार 101 डिग्री फ़ारेनहाइट है।");
+        assert_eq!(clean_reply("कीमत ₹१,५०० है, पहले ₹ 2,000."), "कीमत 1,500 रुपये है, पहले 2,000 रुपये.");
+        assert_eq!(clean_reply("It costs ₹500, not ₹1,250.50. Pay in ₹."), "It costs 500 rupees, not 1,250.50 rupees. Pay in rupees.");
+        assert_eq!(clean_reply("About ₹5 lakh, or ₹2.5 crore."), "About 5 lakh rupees, or 2.5 crore rupees.");
+        assert_eq!(clean_reply("करीब ₹५ लाख लगेंगे।"), "करीब 5 लाख रुपये लगेंगे।");
     }
 
-    /// A real answer in Hindi: HINDI_KEY is the Groq key; one or two requests.
+    /// Real answers in Hindi: HINDI_KEY is the Groq key, HINDI_ASK="a;b" other questions; one or two requests each.
     #[test]
     #[ignore]
     fn live_hindi_answer() {
         let mut b = MimirBrain::new(std::env::var("HINDI_KEY").unwrap(), HaClient::new("http://127.0.0.1:9".into(), "x".into()));
-        for q in ["Why do cats sleep so much? Can you explain in Hindi?", "And what about dogs?"] {
+        let asks = std::env::var("HINDI_ASK").unwrap_or("Why do cats sleep so much? Can you explain in Hindi?;And what about dogs?".into());
+        for q in asks.split(';') {
             let t = Instant::now();
             let a = b.ask(q).unwrap();
             println!("| {} | {} | {} | {:.1}s", q, a, b.last_backend, t.elapsed().as_secs_f32());

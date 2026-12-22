@@ -52,6 +52,7 @@ SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(SERVER_DIR)
 sys.path.insert(0, SERVER_DIR)
 
+from hindi_numbers import english_numbers
 from rvc_lib.models import SynthesizerTrnMs768NSFsid
 from rvc_lib.rmvpe import E2E, MelSpectrogram
 
@@ -66,7 +67,9 @@ HINDI = re.compile("[\u0900-\u097f]")
 
 
 def hindi_text(text: str) -> str:
-    """The Hindi full stop as the one Kokoro knows, and nothing the voice would read out by name (emoji)."""
+    """Numbers in English, the Hindi full stop as the one Kokoro knows, and nothing the voice would read out by name
+    (emoji)."""
+    text = english_numbers(text)
     text = re.sub("\\s*[\u0964\u0965]", ".", text)
     text = re.sub("[^\u0900-\u097f\u0020-\u007e\u00c0-\u024f\u200c\u200d]", " ", text)
     return " ".join(text.split())
