@@ -2,7 +2,7 @@
 //! - Listening (after "Hey Mimir" or Page Up): a wave of three colours that follows the real voice
 //! - A question that waits for a spoken answer ("Say yes to press Send"): the question, in amber
 //! - What it heard, with a spinner while it works ("Looking at your screen")
-//! - The words as they are spoken, sentence by sentence, moving with the voice
+//! - The words as they are spoken, moving with the voice; a text longer than the pill scrolls along
 //! - "Done" for instant commands that say nothing ("Scroll down"), gone in 2 seconds
 //! - Advanced mode: stays up the whole time Mimir listens without the wake word
 //!
@@ -45,7 +45,7 @@ pub enum Mode {
     Heard(String),
     /// A step that takes a moment: "Looking at your screen"
     Working(String),
-    /// The sentence being spoken now
+    /// The reply being spoken
     Speaking(String),
     /// An instant command ran
     Done(String),
@@ -64,8 +64,7 @@ struct State {
     expires: Option<Instant>,
     /// The whole reply being spoken (the question, when an answer is expected next)
     last_spoken: String,
-    /// Level per 20 ms of the sentence being spoken, and when it started playing
-    voice: Option<(Vec<Bands>, Instant)>,
+    voice: Option<Voice>,
     last_note: Option<(String, Instant)>,
 }
 
@@ -83,6 +82,32 @@ fn state() -> &'static Mutex<State> {
             last_note: None,
         })
     })
+}
+
+/// The sentence being spoken now
+#[derive(Clone)]
+struct Voice {
+    /// Level per 20 ms (none when Piper speaks)
+    env: Vec<Bands>,
+    /// When it started playing
+    at: Instant,
+    /// Which letters of the reply it is, spaces not counted
+    from: usize,
+    to: usize,
+}
+
+impl Voice {
+    /// The letter the voice is at, a moment ahead so that its line is there in time.
+    fn letter(&self, now: Instant) -> usize {
+        let all = (self.to - self.from) as f32;
+        let secs = if self.env.is_empty() { all / 14.0 } else { self.env.len() as f32 * 0.02 };
+        let done = (now.duration_since(self.at).as_secs_f32() + 0.25) / secs.max(0.1);
+        self.from + (all * done.min(1.0)) as usize
+    }
+}
+
+fn letters(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_whitespace()).count()
 }
 
 static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -246,13 +271,16 @@ pub fn speech_started(full_text: &str) {
     state().lock().unwrap().last_spoken = full_text.trim().to_string();
 }
 
-/// One sentence starts playing: its words, and its loudness so the pill moves with the voice.
-pub fn speaking(caption: &str, pcm: &[f32], sr: u32) {
+/// Sentence `i` of a reply starts playing: the pill shows the reply, scrolls to that sentence and moves with
+/// its loudness.
+pub fn speaking(sentences: &[String], i: usize, pcm: &[f32], sr: u32) {
     let env = envelope(pcm, sr);
+    let from = sentences[..i].iter().map(|s| letters(s)).sum();
+    let to = from + letters(&sentences[i]);
     {
         let mut s = state().lock().unwrap();
-        s.voice = Some((env, Instant::now()));
-        set_locked(&mut s, Mode::Speaking(caption.trim().to_string()));
+        s.voice = Some(Voice { env, at: Instant::now(), from, to });
+        set_locked(&mut s, Mode::Speaking(sentences.join(" ").trim().to_string()));
     }
     wake();
 }
@@ -333,9 +361,11 @@ fn time_limit(mode: &Mode, since: Instant, expires: Option<Instant>) -> Option<I
     if let Some(e) = expires {
         return Some(e);
     }
+    // a text longer than the pill gets the time to scroll through
+    let more = |t: &str| (letters(t) / 50).saturating_sub(1) as u64 * (READ * 1000.0) as u64;
     let ms = match mode {
-        Mode::Done(_) => 2000,
-        Mode::Note(_) => 2600,
+        Mode::Done(t) => 2000 + more(t),
+        Mode::Note(t) => 2600 + more(t),
         Mode::Listening | Mode::Answer(_) => 25_000,
         Mode::Heard(_) | Mode::Working(_) => 60_000,
         Mode::Speaking(_) => 90_000,
@@ -400,6 +430,9 @@ const GAP: f32 = 10.0;
 const PAD_R: f32 = 16.0;
 const TEXT_MAX: f32 = 420.0;
 const MIN_W: f32 = 180.0;
+const ROWS: usize = 2; // lines of text at a time; more of them scroll
+const MAX_LINES: usize = 120; // what is longer ends with "…"
+const READ: f32 = 1.8; // seconds per line of a long text that is only shown
 const TOP_GAP: f32 = 8.0; // below the top of the work area
 const MAX_W: f32 = PAD_L + ORB + GAP + TEXT_MAX + GAP + 96.0 + PAD_R;
 
@@ -461,37 +494,31 @@ fn look(mode: &Mode) -> Look {
 
 /// Up to `max_lines` lines no wider than `max_w`; what does not fit ends the last line with "…".
 fn wrap(text: &str, max_w: i32, max_lines: usize, measure: &dyn Fn(&str) -> i32) -> Vec<String> {
-    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut words = text.split_whitespace();
+    let mut next = words.next();
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut i = 0;
-    while i < words.len() && lines.len() < max_lines {
-        let cand = if cur.is_empty() { words[i].to_string() } else { format!("{} {}", cur, words[i]) };
+    while let Some(word) = next.filter(|_| lines.len() < max_lines) {
+        let cand = if cur.is_empty() { word.to_string() } else { format!("{} {}", cur, word) };
         if measure(&cand) <= max_w {
             cur = cand;
-            i += 1;
+            next = words.next();
         } else if cur.is_empty() {
-            // one word wider than a line: cut it
-            let mut cut = String::new();
-            for ch in words[i].chars() {
-                let mut c2 = cut.clone();
-                c2.push(ch);
-                if measure(&c2) > max_w {
+            // one word wider than a line (a path, a link): it goes on in the next line
+            let mut cut = 0;
+            for (at, ch) in word.char_indices() {
+                if cut > 0 && measure(&word[..at + ch.len_utf8()]) > max_w {
                     break;
                 }
-                cut = c2;
+                cut = at + ch.len_utf8();
             }
-            if cut.is_empty() {
-                i += 1;
-                continue;
-            }
-            lines.push(cut);
-            i += 1;
+            lines.push(word[..cut].to_string());
+            next = if cut < word.len() { Some(&word[cut..]) } else { words.next() };
         } else {
             lines.push(std::mem::take(&mut cur));
         }
     }
-    let left_over = i < words.len();
+    let left_over = next.is_some();
     if !cur.is_empty() {
         if lines.len() < max_lines {
             lines.push(cur);
@@ -624,8 +651,8 @@ impl Geo {
     }
 }
 
-/// Shadow, body (top-to-bottom gradient), 1 px edge, and the text.
-fn draw_static(cv: &mut Canvas, g: Geo, text: &TextMask, text_col: [f32; 3], text_a: f32) {
+/// Shadow, body (top-to-bottom gradient), 1 px edge, and `ROWS` lines of the text from `scroll` pixels down.
+fn draw_static(cv: &mut Canvas, g: Geo, text: &TextMask, text_col: [f32; 3], text_a: f32, scroll: f32) {
     let shadow_dy = 3.0 * g.s;
     let blur = 13.0 * g.s;
     let lw = g.s.max(1.0);
@@ -656,8 +683,16 @@ fn draw_static(cv: &mut Canvas, g: Geo, text: &TextMask, text_col: [f32; 3], tex
     }
     if text.w > 0 {
         let tx = (g.left() + (PAD_L + ORB + GAP) * g.s).round() as i32;
-        let ty = (g.cy - text.h as f32 / 2.0).round() as i32;
-        for my in 0..text.h {
+        let line = text.h / text.lines.max(1) as i32;
+        let view = line * text.lines.min(ROWS) as i32;
+        let first = scroll.round() as i32;
+        let ty = (g.cy - view as f32 / 2.0).round() as i32 - first;
+        // standing still only whole lines show; between two lines they fade out at the edges
+        let part = (scroll / line.max(1) as f32).fract();
+        let soft = (12.0 * g.s * part.min(1.0 - part)) as i32;
+        for my in (first - soft).max(0)..(first + view + soft).min(text.h) {
+            let past = (first - my).max(my + 1 - first - view).max(0);
+            let edge = 1.0 - past as f32 / (soft + 1) as f32;
             let y = ty + my;
             if y < 0 || y >= cv.h {
                 continue;
@@ -672,7 +707,7 @@ fn draw_static(cv: &mut Canvas, g: Geo, text: &TextMask, text_col: [f32; 3], tex
                     continue;
                 }
                 let clip = g.inside(x as f32 + 0.5, y as f32 + 0.5);
-                let a = c as f32 / 255.0 * text_a * clip;
+                let a = c as f32 / 255.0 * text_a * clip * edge;
                 over(&mut cv.px[(y * cv.w + x) as usize], text_col, a);
             }
         }
@@ -1015,6 +1050,12 @@ struct Pill {
     text_dirty: bool,
     text_id: u64,
     text_alpha: f32,
+    /// How many letters (spaces not counted) the text has up to the end of each line
+    line_ends: Vec<usize>,
+    /// When this text came into the pill
+    text_at: Instant,
+    /// How far the text is scrolled down, in pixels
+    scroll: f32,
     vis: f32,
     w: f32,
     h: f32,
@@ -1027,9 +1068,9 @@ struct Pill {
     swell: f32,
     /// Milliseconds between frames now: fewer frames while nothing moves
     pace: u32,
-    voice: Option<(Vec<Bands>, Instant)>,
+    voice: Option<Voice>,
     cache: Vec<u32>,
-    cache_key: (i32, i32, i32, i32, u64, i32),
+    cache_key: (i32, i32, i32, i32, u64, i32, i32),
     frame_buf: Vec<u32>,
     mem_dc: HDC,
     dib: HBITMAP,
@@ -1073,44 +1114,8 @@ unsafe fn run() {
     if hwnd.is_null() {
         return;
     }
-    let now = Instant::now();
     PILL.with(|p| {
-        *p.borrow_mut() = Some(Pill {
-            hwnd,
-            timer: false,
-            shown: false,
-            scale: 0.0,
-            anchor: (0, 0),
-            font: std::ptr::null_mut(),
-            line_px: 19,
-            text_dy: 0,
-            seq: u64::MAX,
-            content: Mode::Hidden,
-            want: false,
-            look: look(&Mode::Hidden),
-            text: TextMask::empty(),
-            text_dirty: true,
-            text_id: 0,
-            text_alpha: 1.0,
-            vis: 0.0,
-            w: 0.0,
-            h: 0.0,
-            last: now,
-            born: now,
-            level: 0.0,
-            bands: [0.0; 3],
-            wave: Wave::new(0x5EED_1234),
-            swell: 0.0,
-            pace: 0,
-            voice: None,
-            cache: Vec::new(),
-            cache_key: (0, 0, 0, 0, 0, 0),
-            frame_buf: Vec::new(),
-            mem_dc: std::ptr::null_mut(),
-            dib: std::ptr::null_mut(),
-            bits: std::ptr::null_mut(),
-            cap: (0, 0),
-        })
+        *p.borrow_mut() = Some(Pill::new(hwnd));
     });
     PILL_HWND.store(hwnd as isize, Ordering::Release);
     // a state set before the window existed
@@ -1153,6 +1158,49 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 impl Pill {
+    fn new(hwnd: HWND) -> Self {
+        let now = Instant::now();
+        Pill {
+            hwnd,
+            timer: false,
+            shown: false,
+            scale: 0.0,
+            anchor: (0, 0),
+            font: std::ptr::null_mut(),
+            line_px: 19,
+            text_dy: 0,
+            seq: u64::MAX,
+            content: Mode::Hidden,
+            want: false,
+            look: look(&Mode::Hidden),
+            text: TextMask::empty(),
+            text_dirty: true,
+            text_id: 0,
+            text_alpha: 1.0,
+            line_ends: Vec::new(),
+            text_at: now,
+            scroll: 0.0,
+            vis: 0.0,
+            w: 0.0,
+            h: 0.0,
+            last: now,
+            born: now,
+            level: 0.0,
+            bands: [0.0; 3],
+            wave: Wave::new(0x5EED_1234),
+            swell: 0.0,
+            pace: 0,
+            voice: None,
+            cache: Vec::new(),
+            cache_key: (0, 0, 0, 0, 0, 0, 0),
+            frame_buf: Vec::new(),
+            mem_dc: std::ptr::null_mut(),
+            dib: std::ptr::null_mut(),
+            bits: std::ptr::null_mut(),
+            cap: (0, 0),
+        }
+    }
+
     /// The monitor of the window in front: the pill sits centred at the top of its work area.
     unsafe fn place(&mut self) {
         let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
@@ -1190,7 +1238,7 @@ impl Pill {
         self.text_dirty = true;
         let m = 2.0 * MARGIN * scale;
         let cw = (MAX_W * scale + m).ceil() as i32 + 4;
-        let ch = ((H1 + LINE) * scale + m).ceil() as i32 + 4;
+        let ch = ((H1 + LINE * (ROWS - 1) as f32) * scale + m).ceil() as i32 + 4;
         self.ensure_dib(cw, ch);
     }
 
@@ -1218,6 +1266,7 @@ impl Pill {
     }
 
     unsafe fn make_text(&mut self, text: &str) -> TextMask {
+        self.line_ends.clear();
         if text.is_empty() || self.font.is_null() {
             return TextMask::empty();
         }
@@ -1230,10 +1279,32 @@ impl Pill {
             sz.cx
         };
         let max_w = (TEXT_MAX * self.scale) as i32;
-        let lines = wrap(text, max_w, 2, &measure);
+        let lines = wrap(text, max_w, MAX_LINES, &measure);
         SelectObject(dc, old_font);
         DeleteDC(dc);
+        let mut end = 0;
+        for l in &lines {
+            end += letters(l);
+            self.line_ends.push(end);
+        }
         draw_text(self.font, &lines, self.line_px, self.text_dy)
+    }
+
+    /// The line at the top of the pill: the one the voice is at, or the next one every `READ` seconds for a text
+    /// that is only shown. The last lines stay.
+    fn top_line(&self, now: Instant) -> usize {
+        let last = self.line_ends.len().saturating_sub(ROWS);
+        if last == 0 {
+            return 0;
+        }
+        let line = match (&self.voice, &self.content) {
+            (Some(v), Mode::Speaking(_)) => {
+                let at = v.letter(now);
+                self.line_ends.iter().take_while(|&&end| end <= at).count()
+            }
+            _ => (now.duration_since(self.text_at).as_secs_f32() / READ) as usize,
+        };
+        line.min(last)
     }
 
     /// The size the pill is heading to, physical pixels.
@@ -1249,7 +1320,7 @@ impl Pill {
         if right_w > 0.0 {
             w += GAP + right_w;
         }
-        let h = H1 + LINE * (self.text.lines.max(1) - 1) as f32;
+        let h = H1 + LINE * (self.text.lines.clamp(1, ROWS) - 1) as f32;
         (w.max(MIN_W).min(MAX_W) * s, h * s)
     }
 
@@ -1287,6 +1358,12 @@ impl Pill {
                     self.text_dirty = false;
                     self.text_id += 1;
                     self.text_alpha = if self.shown { 0.0 } else { 1.0 };
+                    self.text_at = now;
+                    self.scroll = 0.0;
+                }
+                if !self.shown {
+                    self.text_at = now;
+                    self.scroll = 0.0;
                 }
                 if lk.level != Level::Calm && !(was_listening && lk.level == Level::Mic) {
                     self.bands = [0.0; 3];
@@ -1327,6 +1404,11 @@ impl Pill {
         if self.text_alpha > 0.99 {
             self.text_alpha = 1.0;
         }
+        let scroll_to = (self.top_line(now) as i32 * self.line_px) as f32;
+        self.scroll += (scroll_to - self.scroll) * k(0.11);
+        if (scroll_to - self.scroll).abs() < 0.5 {
+            self.scroll = scroll_to;
+        }
         let target: Bands = match self.look.level {
             Level::Mic => {
                 let (chunk, at) = *MIC.lock().unwrap_or_else(|e| e.into_inner());
@@ -1336,7 +1418,7 @@ impl Pill {
                 }
             }
             Level::Voice => match &self.voice {
-                Some((env, t0)) => env.get((now.duration_since(*t0).as_millis() / 20) as usize).copied().unwrap_or([0.0; 3]),
+                Some(v) => v.env.get((now.duration_since(v.at).as_millis() / 20) as usize).copied().unwrap_or([0.0; 3]),
                 None => [0.0; 3],
             },
             Level::Calm => [0.0; 3],
@@ -1364,6 +1446,7 @@ impl Pill {
             || self.w != tw
             || self.h != th
             || self.text_alpha < 1.0
+            || self.scroll != scroll_to
             || matches!(self.look.right, Right::Spinner);
         let pace = if moving { 15 } else { 33 };
         if !self.timer || pace != self.pace {
@@ -1391,14 +1474,15 @@ impl Pill {
             s,
         };
         let n = (ww * wh) as usize;
-        let key = (ww, wh, (self.w * 4.0) as i32, (self.h * 4.0) as i32, self.text_id, (self.text_alpha * 48.0) as i32);
+        let scroll = self.scroll.round() as i32;
+        let key = (ww, wh, (self.w * 4.0) as i32, (self.h * 4.0) as i32, self.text_id, (self.text_alpha * 48.0) as i32, scroll);
         if key != self.cache_key || self.cache.len() != n {
             self.cache_key = key;
             self.cache.clear();
             self.cache.resize(n, 0);
             let (col, a) = if self.look.dim { (TEXT2, 0.86) } else { ([1.0, 1.0, 1.0], 0.97) };
             let mut cv = Canvas { px: &mut self.cache, w: ww, h: wh };
-            draw_static(&mut cv, g, &self.text, col, a * self.text_alpha);
+            draw_static(&mut cv, g, &self.text, col, a * self.text_alpha, self.scroll);
         }
         self.frame_buf.clear();
         self.frame_buf.extend_from_slice(&self.cache);
@@ -1473,48 +1557,21 @@ pub(crate) unsafe fn font_of(px: i32) -> HFONT {
     std::ptr::null_mut()
 }
 
-/// Draws one frame of a state off screen (no window), for checking the look: the wave after `t` seconds.
+/// A pill without a window, its text laid out.
 #[cfg(test)]
-fn render_preview(mode: &Mode, scale: f32, bands: Bands, t: f32) -> (i32, i32, Vec<u32>) {
+unsafe fn unshown(mode: &Mode, scale: f32) -> Pill {
+    let mut p = Pill { shown: true, content: mode.clone(), want: true, look: look(mode), vis: 1.0, ..Pill::new(std::ptr::null_mut()) };
+    p.set_scale(scale);
+    p.text = p.make_text(&p.look.text.clone());
+    p
+}
+
+/// Draws one frame of a state off screen (no window), for checking the look: the wave after `t` seconds, the text
+/// `scroll` lines down.
+#[cfg(test)]
+fn render_preview(mode: &Mode, scale: f32, bands: Bands, t: f32, scroll: f32) -> (i32, i32, Vec<u32>) {
     unsafe {
-        let mut p = Pill {
-            hwnd: std::ptr::null_mut(),
-            timer: false,
-            shown: true,
-            scale: 0.0,
-            anchor: (0, 0),
-            font: std::ptr::null_mut(),
-            line_px: 19,
-            text_dy: 0,
-            seq: 0,
-            content: mode.clone(),
-            want: true,
-            look: look(mode),
-            text: TextMask::empty(),
-            text_dirty: true,
-            text_id: 1,
-            text_alpha: 1.0,
-            vis: 1.0,
-            w: 0.0,
-            h: 0.0,
-            last: Instant::now(),
-            born: Instant::now(),
-            level: 0.0,
-            bands: [0.0; 3],
-            wave: Wave::new(0x5EED_1234),
-            swell: 0.0,
-            pace: 0,
-            voice: None,
-            cache: Vec::new(),
-            cache_key: (0, 0, 0, 0, 0, 0),
-            frame_buf: Vec::new(),
-            mem_dc: std::ptr::null_mut(),
-            dib: std::ptr::null_mut(),
-            bits: std::ptr::null_mut(),
-            cap: (0, 0),
-        };
-        p.set_scale(scale);
-        p.text = p.make_text(&p.look.text.clone());
+        let mut p = unshown(mode, scale);
         p.bands = bands;
         p.level = bands[0].max(bands[1]).max(bands[2]);
         for _ in 0..(t / 0.015) as usize {
@@ -1532,7 +1589,7 @@ fn render_preview(mode: &Mode, scale: f32, bands: Bands, t: f32) -> (i32, i32, V
         let (col, a) = if p.look.dim { (TEXT2, 0.86) } else { ([1.0, 1.0, 1.0], 0.97) };
         {
             let mut cv = Canvas { px: &mut buf, w: ww, h: wh };
-            draw_static(&mut cv, g, &p.text, col, a);
+            draw_static(&mut cv, g, &p.text, col, a, scroll * p.line_px as f32);
             draw_orb(&mut cv, g, p.look.accent, p.look.glyph, p.level, 0.4, 1.0);
             let right_x = g.left() + 2.0 * g.hw - PAD_R * s;
             match p.look.right {
@@ -1579,9 +1636,46 @@ mod tests {
         assert_eq!(l[0], "one two");
         assert!(l[1].ends_with('\u{2026}'), "{:?}", l);
         assert!(fake_measure(&l[1]) <= 100);
-        let l = wrap("supercalifragilistic", 80, 2, &fake_measure);
-        assert!(fake_measure(&l[0]) <= 80);
+        // a word wider than a line goes on in the next one, nothing is lost
+        assert_eq!(wrap("see supercalifragilistic now", 80, 9, &fake_measure), vec!["see", "supercal", "ifragili", "stic now"]);
         assert!(wrap("", 100, 2, &fake_measure).is_empty());
+    }
+
+    const LONG: [&str; 3] = [
+        "Cats sleep up to sixteen hours a day because hunting takes short bursts of a lot of energy.",
+        "Even a cat that only hunts its food bowl keeps the habit, so it naps after every meal and before the next one.",
+        "Mostly, though, they do it to remind you who works for whom in your house.",
+    ];
+
+    #[test]
+    fn a_long_reply_scrolls_along_with_the_voice() {
+        let said = LONG.map(String::from);
+        let mut p = unsafe { unshown(&Mode::Speaking(said.join(" ")), 1.0) };
+        let n = p.line_ends.len();
+        assert!(n >= 4, "{n} lines");
+        assert_eq!(*p.line_ends.last().unwrap(), letters(&said.join(" ")), "no letter is lost");
+        let (t0, sec) = (Instant::now(), Duration::from_secs(1));
+        let mut from = 0;
+        let mut seen = vec![0];
+        for s in &said {
+            // five seconds of sound for each sentence
+            p.voice = Some(Voice { env: vec![[0.5; 3]; 250], at: t0, from, to: from + letters(s) });
+            for t in 0..5 {
+                seen.push(p.top_line(t0 + sec * t));
+            }
+            from += letters(s);
+        }
+        assert!(seen.windows(2).all(|w| w[1] == w[0] || w[1] == w[0] + 1), "line by line, never back: {seen:?}");
+        assert_eq!(*seen.last().unwrap(), n - ROWS, "ends with the last lines: {seen:?}");
+        // Piper gives no sound to go by
+        p.voice = Some(Voice { env: Vec::new(), at: t0, from: 0, to: from });
+        assert_eq!((p.top_line(t0), p.top_line(t0 + sec * 60)), (0, n - ROWS));
+        // a long question that waits for an answer goes on by itself, a short one stands still
+        let asks = unsafe { unshown(&Mode::Answer(said.join(" ")), 1.0) };
+        assert_eq!((asks.top_line(asks.text_at), asks.top_line(asks.text_at + sec * 2), asks.top_line(asks.text_at + sec * 60)), (0, 1, n - ROWS));
+        let short = unsafe { unshown(&Mode::Answer("Say yes to press Send.".into()), 1.0) };
+        assert_eq!(short.top_line(short.text_at + sec * 60), 0);
+        assert!(time_limit(&Mode::Note(said.join(" ")), t0, None) > time_limit(&Mode::Note("Microphone off".into()), t0, None));
     }
 
     #[test]
@@ -1726,7 +1820,7 @@ mod tests {
         let pcm: Vec<f32> = (0..24000 * 2)
             .map(|i| (i as f32 * 0.07).sin() * 0.35 * ((i as f32 / 3100.0).sin().abs()))
             .collect();
-        speaking(text, &pcm, 24000);
+        speaking(&[text.to_string()], 0, &pcm, 24000);
         sleep(700);
         snap("5_speaking");
         speech_done();
@@ -1759,6 +1853,41 @@ mod tests {
         assert!(r1.top > -40 && r1.top < 60 && r8.top > -40 && r8.top < 60, "at the top of the screen");
     }
 
+    /// A long reply on this screen, with a picture twice a second (MIMIR_PILL_LIVE=folder, as above).
+    #[test]
+    #[ignore]
+    fn live_long_reply() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{CAPTUREBLT, SRCCOPY};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let dir = std::env::var("MIMIR_PILL_LIVE").unwrap_or_else(|_| ".".into());
+        let sleep = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+        start();
+        sleep(600);
+        let _real = crate::screen::PhysicalPixels::new();
+        let said = LONG.map(String::from);
+        let mut n = 0;
+        for i in 0..said.len() {
+            let secs = letters(&said[i]) as f32 / 26.0;
+            let pcm: Vec<f32> = (0..(24000.0 * secs) as usize)
+                .map(|i| (i as f32 * 0.07).sin() * 0.35 * ((i as f32 / 3100.0).sin().abs()))
+                .collect();
+            let t = Instant::now();
+            speaking(&said, i, &pcm, 24000);
+            while t.elapsed().as_secs_f32() < secs {
+                sleep(500);
+                let mut r: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetWindowRect(PILL_HWND.load(Ordering::Acquire) as HWND, &mut r) };
+                let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+                let shot = crate::screen::capture_rect_rop(r.left, r.top, w, h, 4000, SRCCOPY | CAPTUREBLT).expect("capture");
+                std::fs::write(format!("{dir}/long_{n:02}.jpg"), &shot.jpeg).unwrap();
+                n += 1;
+            }
+        }
+        speech_done();
+        sleep(1500);
+    }
+
     /// Every state drawn off screen over a light and a dark backdrop, saved as one JPEG
     /// (MIMIR_PILL_PREVIEW=path cargo test --release overlay::tests::preview -- --ignored).
     #[test]
@@ -1781,7 +1910,10 @@ mod tests {
             (Mode::Note("Didn't catch that".into()), quiet),
             (Mode::Live, speechy),
         ];
-        let frames: Vec<(i32, i32, Vec<u32>)> = states.iter().enumerate().map(|(i, (m, h))| render_preview(m, scale, *h, 1.0 + 0.7 * i as f32)).collect();
+        let mut frames: Vec<(i32, i32, Vec<u32>)> = states.iter().enumerate().map(|(i, (m, h))| render_preview(m, scale, *h, 1.0 + 0.7 * i as f32, 0.0)).collect();
+        // a long reply, scrolled down
+        let long = Mode::Speaking(LONG.join(" "));
+        frames.extend([0.0, 0.25, 0.5, 1.0, 3.0].map(|lines| render_preview(&long, scale, speechy, 2.0, lines)));
         let cw = frames.iter().map(|f| f.0).max().unwrap() * 2 + 30;
         let ch: i32 = frames.iter().map(|f| f.1 + 6).sum::<i32>() + 10;
         let mut rgb = vec![0u8; (cw * ch * 3) as usize];

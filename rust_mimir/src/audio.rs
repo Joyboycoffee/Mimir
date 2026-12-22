@@ -571,7 +571,7 @@ impl Drop for SpeechDone {
 
 /// Speaks `text`. The voice for it is made while `before` (the done chime) still plays, so the first word
 /// follows the chime at once instead of waiting for the voice server after it. Sentences are made in order
-/// on one thread and each plays as soon as it is ready; the pill shows each one as it plays.
+/// on one thread and each plays as soon as it is ready; the pill scrolls along with them.
 pub fn speak_mimir_after(
     voice_port: u16,
     piper_exe: &str,
@@ -596,6 +596,7 @@ pub fn speak_mimir_after(
     *FIRST_AUDIO.lock().unwrap() = None;
     let spoken = format_for_speech(text);
     let chunks = split_tts_chunks(&spoken);
+    let shown: Vec<String> = chunks.iter().map(|c| caption(c)).collect();
     let (tx, rx) = mpsc::sync_channel::<(usize, Option<(Vec<f32>, u32)>)>(4);
     let to_make = chunks.clone();
     std::thread::spawn(move || {
@@ -622,12 +623,12 @@ pub fn speak_mimir_after(
                         *first = Some(Instant::now());
                     }
                 }
-                crate::overlay::speaking(&caption(&chunks[i]), &pcm, sr);
+                crate::overlay::speaking(&shown, i, &pcm, sr);
                 play_speech(&pcm, sr)?;
             }
             // The voice server failed on the first sentence: Piper says the whole reply
             Ok((0, None)) => {
-                crate::overlay::speaking(text, &[], 0);
+                crate::overlay::speaking(&[text.to_string()], 0, &[], 0);
                 return speak_piper_ryan(piper_exe, model_onnx, text);
             }
             // A later sentence failed: skip it, as before
