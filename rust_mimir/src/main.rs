@@ -31,6 +31,7 @@ mod personal;
 mod replay_diag;
 mod routines;
 mod screen;
+mod songs;
 mod speech;
 mod timer;
 mod uia;
@@ -732,6 +733,14 @@ fn stt_best(groq_key: &str, spotter: &mut VoskWakeSpotter, samples: &[f32], base
             Ok((crate::speech::strip_wake_words(&offline), true))
         }
     }
+}
+
+/// "Play for you on Spotify" -> "Play Tere Liye on Spotify": Hindi titles, which speech-to-text takes for English.
+fn song_put_right(brain: &mut MimirBrain, text: String, samples: &[f32], offline: bool) -> String {
+    if offline || pc::song_request(&text).is_none() {
+        return text;
+    }
+    brain.right_song(&text, &floats_to_wav16k(samples), brain::LOCAL_STT_PORT).unwrap_or(text)
 }
 
 /// Writing the words down during pauses (never in private mode).
@@ -1702,6 +1711,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                 brain::last_stt_source().to_string()
                             };
                             log_line(base, &format!("User [Adv] (cap={:.2}s, audio={:.2}s, {:.2}s {}): {}", cap_dt, wav_secs, stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&text)));
+                            let text = song_put_right(&mut brain, text, stt_audio, priv_on);
                             overlay::heard(&text);
                             let t1 = Instant::now();
                             brain.maybe_not_for_me = not_you.is_some();
@@ -2022,6 +2032,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                             let up = wake_sound.map_or(0.0, |(word, before, _)| 20.0 * (word / before.max(1e-6)).max(1e-6).log10());
                             log_line(base, &format!("This PC was playing: match {:.2}, wake word {:+.1} dB above it", rec.fits_pc, up));
                         }
+                        let text = if nothing || not_you.is_some() { text } else { song_put_right(&mut brain, text, stt_audio, priv_on || stt_offline) };
                         if !nothing {
                             // the pill says when the words came from the offline model (Groq at its limit)
                             overlay::heard(&if stt_offline { format!("{} · offline", text) } else { text.clone() });

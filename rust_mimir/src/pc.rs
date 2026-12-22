@@ -2655,7 +2655,7 @@ fn extract_browser_intent(norm: &str) -> Option<BrowserIntent> {
         let q = &clean["search ".len()..clean.len() - " on youtube".len()];
         yt_query = Some(q.trim());
     } else if let Some(rest) = clean.strip_prefix("play ") {
-        for pat in [" on youtube", " in youtube", " from youtube"] {
+        for pat in [" on youtube", " in youtube", " from youtube", " at youtube"] {
             if let Some(q) = rest.strip_suffix(pat) {
                 is_play_action = true;
                 yt_query = Some(normalize_song_query(q));
@@ -2736,7 +2736,7 @@ fn extract_spotify_song_query(clean: &str) -> Option<String> {
             .strip_prefix("play ")
             .or_else(|| clean.find(" play ").map(|i| clean[i + 6..].trim()))?;
         let mut found = None;
-        for pat in [" on spotify", " in spotify", " from spotify"] {
+        for pat in [" on spotify", " in spotify", " from spotify", " at spotify", " on the spotify"] {
             if let Some(q) = rest.strip_suffix(pat) {
                 found = Some(normalize_song_query(q));
                 break;
@@ -3101,7 +3101,46 @@ fn extract_open_target(clean: &str) -> Option<String> {
     Some(t.to_string())
 }
 
-pub fn detect_pc_intent(text: &str) -> Option<String> {
+/// The song in a request that is only that ("Play Tere Liye on Spotify"), and where to play it: " on Spotify",
+/// " on YouTube" or "" when he did not say.
+pub fn song_request(text: &str) -> Option<(String, &'static str)> {
+    let norm = norm_request(text);
+    if norm.contains(" phone") || norm.contains(" mobile") || crate::multi::split_commands(text).len() > 1 {
+        return None;
+    }
+    let clean = clean_conversational_phrase(&norm);
+    let (song, place) = if norm.contains("youtube") {
+        match extract_browser_intent(&norm)? {
+            BrowserIntent::YoutubePlay { query, .. } => (query, " on YouTube"),
+            _ => return None,
+        }
+    } else if norm.contains("spotify") {
+        if !["play ", "open spotify ", "launch spotify ", "start spotify ", "on spotify ", "spotify "].iter().any(|s| clean.starts_with(s)) {
+            return None;
+        }
+        (extract_spotify_song_query(&clean)?, " on Spotify")
+    } else {
+        (plain_song(&clean)?.to_string(), "")
+    };
+    if collect_curated_apps().contains_key(song.as_str()) {
+        return None;
+    }
+    Some((song, place))
+}
+
+/// "play starboy", with no place named: the song. Not for "play music", nor for a video or another player.
+fn plain_song(clean: &str) -> Option<&str> {
+    let song = normalize_song_query(clean.strip_prefix("play ")?);
+    let padded = format!(" {} ", song);
+    let elsewhere = ["youtube", "tv", "brave", "chrome", "browser", "vlc", "speaker", "speakers"]
+        .iter()
+        .any(|w| padded.contains(&format!(" {} ", w)));
+    let video = song.starts_with("a video ") || song.starts_with("video ");
+    (!is_generic_resume_media_query(song) && !elsewhere && !video).then_some(song)
+}
+
+/// The request in small letters without punctuation, app names put right.
+fn norm_request(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let spaced: String = lower
         .chars()
@@ -3121,7 +3160,11 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
         .filter(|w| !w.is_empty())
         .collect();
     // "open anti-revity" -> "open antigravity", "resume playing on spot" -> "... on spotify"
-    let norm = crate::speech::fix_misheard_names(&words.join(" "));
+    crate::speech::fix_misheard_names(&words.join(" "))
+}
+
+pub fn detect_pc_intent(text: &str) -> Option<String> {
+    let norm = norm_request(text);
     if norm.is_empty() {
         return None;
     }
@@ -3278,30 +3321,16 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
 
     // 3. Default Music Player = Spotify when a song is requested without naming a platform
     // (e.g. "Play Starboy", "Can you play Blinding Lights?"), while preserving games & generic "play music" resume
-    if let Some(raw_play) = clean_phrase.strip_prefix("play ") {
-        let song_q = normalize_song_query(raw_play);
-        let q_pad = format!(" {} ", song_q);
-        let non_spotify_target = q_pad.contains(" youtube ")
-            || q_pad.contains(" tv ")
-            || q_pad.contains(" brave ")
-            || q_pad.contains(" chrome ")
-            || q_pad.contains(" browser ")
-            || q_pad.contains(" vlc ")
-            || q_pad.contains(" speaker ")
-            || q_pad.contains(" speakers ")
-            || song_q.starts_with("a video ")
-            || song_q.starts_with("video ");
-        if !is_generic_resume_media_query(song_q) && !non_spotify_target {
-            let curated = collect_curated_apps();
-            if curated.contains_key(song_q) {
-                if !cfg!(test) {
-                    let _ = execute_pc_action("open_app", Some(song_q), None);
-                }
-                return Some(format!("Launching {} on your PC.", song_q));
+    if let Some(song_q) = plain_song(&clean_phrase) {
+        let curated = collect_curated_apps();
+        if curated.contains_key(song_q) {
+            if !cfg!(test) {
+                let _ = execute_pc_action("open_app", Some(song_q), None);
             }
-            let _ = execute_pc_action("spotify_play", Some(song_q), None);
-            return Some(format!("Playing {} on Spotify now.", song_q));
+            return Some(format!("Launching {} on your PC.", song_q));
         }
+        let _ = execute_pc_action("spotify_play", Some(song_q), None);
+        return Some(format!("Playing {} on Spotify now.", song_q));
     }
 
     // 4. Media Controls

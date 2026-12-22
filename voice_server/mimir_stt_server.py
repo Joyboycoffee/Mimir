@@ -3,6 +3,7 @@ Mimir local speech-to-text server: OpenAI whisper-large-v3-turbo (the model Groq
 100% local on 127.0.0.1:9879, no daily limit, nothing leaves the PC.
 
 POST /stt?prompt=<words to expect>   body: a 16 kHz mono 16-bit WAV   ->  {"text": "...", "ms": 180}
+POST /stt?song=1                     the same body, a request for a song  ->  {"text": "...", "hindi": "...", "ms": 350}
 GET  /health                                                         ->  {"ok": true, "ready": true, ...}
 POST /shutdown
 """
@@ -38,6 +39,13 @@ torch.set_num_threads(2)
 SR = 16000
 # Whisper hears 30 s at a time; longer clips are written down window by window
 WINDOW = 30 * SR
+# Told that it hears English, Whisper writes Hindi titles by ear or even translates them ("Tere Liye" became "for you").
+# A request for a song is heard twice more: with titles of both kinds as the hint, and as Hindi.
+SONG_HINT = (
+    "Play Tum Hi Ho on Spotify. Play Blinding Lights on Spotify. Play Kabira. Play Believer. "
+    "Play Ae Dil Hai Mushkil on Spotify. Play Shape of You. Play Ilahi, Zaalima, Janam Janam."
+)
+SONG_HINT_HINDI = "प्ले तुम ही हो ऑन स्पॉटिफाई। प्ले कबीरा।"
 
 
 class Whisper:
@@ -80,11 +88,13 @@ class Whisper:
         return ids
 
     @torch.inference_mode()
-    def _window(self, audio: np.ndarray, prompt: str) -> str:
+    def _window(self, audio: np.ndarray, prompt: str, language: str = "en", most: int | None = None) -> str:
         feats = self.processor(audio, sampling_rate=SR, return_tensors="pt").input_features
         feats = feats.to(self.device, dtype=self.dtype)
         # up to 448 tokens with the prompt: far more than any command
-        kwargs = dict(language="en", task="transcribe", do_sample=False, num_beams=1)
+        kwargs = dict(language=language, task="transcribe", do_sample=False, num_beams=1)
+        if most:
+            kwargs["max_new_tokens"] = most  # Hindi letters for English words can go round in circles
         ids = self._prompt_ids(prompt)
         if ids is not None:
             kwargs["prompt_ids"] = ids
@@ -104,6 +114,14 @@ class Whisper:
                     break  # a sliver at the end of a long clip
                 parts.append(self._window(chunk, prompt))
             return " ".join(p for p in parts if p).strip()
+
+    def song(self, audio: np.ndarray) -> tuple[str, str]:
+        with self.lock:
+            clip = audio[:WINDOW]
+            return (
+                self._window(clip, SONG_HINT, most=60),
+                self._window(clip, SONG_HINT_HINDI, language="hi", most=50).replace("\ufffd", ""),
+            )
 
 
 ENGINE = Whisper()
@@ -212,8 +230,13 @@ class SttHandler(BaseHTTPRequestHandler):
             return
         try:
             audio = read_wav(raw)
-            prompt = parse_qs(url.query).get("prompt", [""])[0]
+            query = parse_qs(url.query)
+            prompt = query.get("prompt", [""])[0]
             t = time.time()
+            if "song" in query:
+                text, hindi = ENGINE.song(audio)
+                self._json(200, {"ok": True, "text": text, "hindi": hindi, "ms": int((time.time() - t) * 1000)})
+                return
             text = ENGINE.transcribe(audio, prompt)
             ms = int((time.time() - t) * 1000)
             self._json(200, {"ok": True, "text": text, "ms": ms, "seconds": round(len(audio) / SR, 2)})

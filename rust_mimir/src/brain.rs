@@ -1888,6 +1888,36 @@ impl MimirBrain {
         self.one_shot_raw(messages, models, max_tokens).map_or_else(|why| why, |text| clean_reply(&text))
     }
 
+    /// The request with its song title put right, when it asks for a song. `None`: leave it as it was heard.
+    pub fn right_song(&mut self, text: &str, wav_bytes: &[u8], port: u16) -> Option<String> {
+        if self.private_mode {
+            return None;
+        }
+        let (heard, place) = crate::pc::song_request(text)?;
+        let t0 = Instant::now();
+        let again = crate::songs::hear(local_stt_agent(), wav_bytes, port)
+            .map_err(|e| crate::log(&format!("The song was not heard again: {}", e)))
+            .ok()?;
+        let song = again.title(&heard, |messages| {
+            // the big Groq model knows the songs and answers in half a second; the music should not wait long for any
+            ["openai/gpt-oss-120b", OTHER_AI, VISION_MODEL].iter().filter(|m| **m != OTHER_AI || other_ai().is_some()).find_map(|model| {
+                let mut body = json!({"messages": messages, "max_tokens": 300, "temperature": 0.0});
+                match *model {
+                    VISION_MODEL => body["reasoning_effort"] = json!("none"),
+                    OTHER_AI => {}
+                    _ => body["reasoning_effort"] = json!("low"),
+                }
+                let answer = send_chat(model, &self.groq_key, body, Duration::from_secs(4)).ok()?;
+                answer["content"].as_str().map(String::from).filter(|a| !a.trim().is_empty())
+            })
+        });
+        crate::log(&format!(
+            "Song: heard \"{}\", \"{}\", \"{}\" -> {} ({:.2}s)",
+            heard, again.hinted, again.hindi, song, t0.elapsed().as_secs_f32()
+        ));
+        (!song.eq_ignore_ascii_case(&heard)).then(|| format!("Play {}{}", song, place))
+    }
+
     /// `one_shot` with the model's own words, line by line. Err: what to tell the user instead.
     fn one_shot_raw(&mut self, messages: &[Value], models: &[&'static str], max_tokens: u32) -> Result<String, String> {
         let models = with_other(models);
@@ -4081,6 +4111,48 @@ mod line_tests {
 #[cfg(test)]
 mod control_tests {
     use super::*;
+
+    #[test]
+    fn a_song_is_asked_for() {
+        use crate::pc::song_request;
+        let song = |t: &str| song_request(t).map(|(s, p)| format!("{}|{}", s, p));
+        assert_eq!(song("Play for you on Spotify.").as_deref(), Some("for you| on Spotify"));
+        assert_eq!(song("Can you please play Tere Liye?").as_deref(), Some("tere liye|"));
+        assert_eq!(song("Open Spotify and play Tum Hi Ho").as_deref(), Some("tum hi ho| on Spotify"));
+        assert_eq!(song("Play Khat at Spotify.").as_deref(), Some("khat| on Spotify"));
+        assert_eq!(song("Play Starboy on YouTube.").as_deref(), Some("starboy| on YouTube"));
+        for t in [
+            "Resume playing on Spotify.", "Play some music on Spotify.", "Play music", "Turn off the tube light.", "Close Spotify.",
+            "You can resume playing on Spotify.", "Play and pause", "Open Antigravity and resume playing on Spotify", "Play a video on YouTube on my phone",
+            "Turn off the light and play Starboy on Spotify", "Play calculator",
+        ] {
+            assert_eq!(song(t), None, "{}", t);
+        }
+    }
+
+    /// Real hearing (a second speech-to-text server on SONG_PORT) and real picking, for `<title>.wav` files in SONG_DIR.
+    #[test]
+    #[ignore]
+    fn live_song_titles() {
+        let port = std::env::var("SONG_PORT").unwrap().parse().unwrap();
+        if let Ok(file) = std::env::var("SONG_GEMINI") {
+            let ai = other_from(&HashMap::new(), &std::fs::read_to_string(file).unwrap(), &[]).unwrap();
+            *OTHER.lock().unwrap() = Some(OtherSetup { env: HashMap::new(), file: "none".into(), saved: None, listed: Vec::new(), ai: Some(Arc::new(ai)) });
+        }
+        let mut b = MimirBrain::new(std::env::var("SONG_KEY").unwrap_or_default(), HaClient::new("http://127.0.0.1:9".into(), "x".into()));
+        for f in std::fs::read_dir(std::env::var("SONG_DIR").unwrap()).unwrap().flatten() {
+            let wav = std::fs::read(f.path()).unwrap();
+            let v: Value = local_stt_agent().post(&format!("http://127.0.0.1:{}/stt", port)).query("prompt", stt_prompt()).send_bytes(&wav).unwrap().into_json().unwrap();
+            // "<title>~for you.wav": what the first hearing is to have written
+            let stem = f.path().file_stem().unwrap().to_string_lossy().into_owned();
+            let text = stem.split_once('~').map_or_else(|| v["text"].as_str().unwrap().to_string(), |(_, a)| format!("Play {} on Spotify.", a));
+            // Groq's limit a minute
+            std::thread::sleep(Duration::from_secs(std::env::var("SONG_PAUSE").map_or(0, |s| s.parse().unwrap())));
+            let t = Instant::now();
+            let now = b.right_song(&text, &wav, port);
+            println!("{:?} | {} | {:?} | {} | {:.2}s", f.path().file_stem().unwrap(), text, now, ANSWERED.lock().unwrap(), t.elapsed().as_secs_f32());
+        }
+    }
 
     #[test]
     fn what_the_chat_model_may_do_at_home() {
