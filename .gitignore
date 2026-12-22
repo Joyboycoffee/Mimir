@@ -1,0 +1,37 @@
+# Secrets & Local Runtime Config
+.env
+gemini_keys.env
+# Notes about this home and its servers: the repository is public
+HANDOFF.md
+personal.json
+# Wake word training: made from the owner's own voice recordings
+tools/train_hey_mimir_*.py
+tools/wake_retrain/
+*.log
+
+# Compiled Binaries & Build Artifacts
+rust_mimir/target/
+*.exe
+*.dll
+*.pdb
+
+# Downloaded Models, Voice Env & Runtimes
+models/
+piper/
+voice_env/
+native/
+*.gguf
+*.onnx
+*.pth
+*.index
+*.tar.bz2
+*.zip
+mimir_keywords.txt
+mimir_reminders.json
+mimir_calendar.json
+mimir_profile.json
+mimir_app_notes.json
+ha_devices_cache.txt
+calendars/
+__pycache__/
+*.pyc

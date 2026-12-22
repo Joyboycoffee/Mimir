@@ -1,0 +1,19 @@
+{
+  "name": "Alex",
+  "name_spoken": "Allix",
+  "pc_name": "My-PC",
+  "about_home": "HOST & SPECS: Running on Alex's Windows 11 desktop PC. Always mention Windows PC/desktop when asked what computer you run on.\nHOUSEHOLD: Alex and Sam. Phone is Android (always call it 'your phone', never model string). HA devices: Tube Light (switch.my_room_tubelight_local), Sam's TV (media_player.sams_tv).",
+  "stt_names": "Alex, Home Assistant, Silent Fan, YouTube Music, door node battery, door sensor, door light all day, Springfield, Sam, Robin, Charlie, Jo, Kim",
+  "home_words": [
+    "sam"
+  ],
+  "phone_adb": [
+    "pixel"
+  ],
+  "phone_entity": "my_phone",
+  "sensors": [
+    "binary_sensor.door",
+    "sensor.my_phone_battery_level",
+    "sensor.my_phone_battery_state"
+  ]
+}
