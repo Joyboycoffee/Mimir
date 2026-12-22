@@ -747,11 +747,50 @@ exit 2
     let _ = run_ps(&script);
 }
 
+/// Spotify's search page for `query`: its window and the rows on it.
+pub(crate) fn spotify_search(query: &str) -> (Option<isize>, Vec<crate::spotify::Row>) {
+    // "lost in time by tala anjum": "by" is no word of the title or the artist
+    let words = query.trim().rsplit_once(" by ").map_or(query.trim().to_string(), |(t, a)| format!("{} {}", t, a));
+    let before = find_spotify_hwnd();
+    let rows_before = before.map(crate::spotify::read).unwrap_or_default();
+    if shell_open(&format!("spotify:search:{}", url_encode(&words).replace('+', "%20")), None).is_err() {
+        return (before, Vec::new());
+    }
+    let limit = Duration::from_secs(if before.is_some() { 6 } else { 20 });
+    let rows = crate::spotify::wait_for_rows(find_spotify_hwnd, &rows_before, Duration::from_millis(2500), limit);
+    (find_spotify_hwnd(), rows)
+}
+
+/// Plays the row that fits and writes down what Spotify plays then. False: nothing was pressed.
+pub(crate) fn spotify_play_from_search(query: &str) -> bool {
+    let t0 = Instant::now();
+    let (Some(h), rows) = spotify_search(query) else { return false };
+    let row = match crate::spotify::play(h, &rows, query) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::log(&format!("Spotify search for \"{}\": {}; using quick search", query, e));
+            return false;
+        }
+    };
+    let took = t0.elapsed().as_secs_f32();
+    std::thread::sleep(Duration::from_millis(1500));
+    let (status, track) = read_spotify_gsmtc_state();
+    crate::log(&format!(
+        "Spotify: asked \"{}\" -> {} \"{}\" by {} ({} rows, {:.1}s); now {}: {}",
+        query, row.kind, row.title, row.by.join(", "), rows.len(), took, status, track
+    ));
+    true
+}
+
 fn spawn_spotify_search_and_play(query: String) {
     if cfg!(test) || query.trim().is_empty() {
         return;
     }
     std::thread::spawn(move || {
+        if spotify_play_from_search(&query) {
+            return;
+        }
+        // the search page could not be read: Spotify's quick search and its first hit
         let (before_status, before_track) = read_spotify_gsmtc_state();
         let roam_app = std::env::var("APPDATA").unwrap_or_default();
         let spot_exe = PathBuf::from(&roam_app).join(r"Spotify\Spotify.exe");

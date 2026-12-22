@@ -32,6 +32,7 @@ mod replay_diag;
 mod routines;
 mod screen;
 mod songs;
+mod spotify;
 mod speech;
 mod timer;
 mod uia;

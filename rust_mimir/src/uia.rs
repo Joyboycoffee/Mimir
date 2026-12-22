@@ -284,6 +284,47 @@ unsafe fn press_element(el: &IUIAutomationElement, kind: &str) -> Result<(), Str
     Err("it doesn't take presses".into())
 }
 
+/// The groups, cells and buttons of a window in reading order, off the screen too: Spotify's search results.
+pub fn outline(hwnd: isize) -> Result<Vec<Control>, String> {
+    on_com_thread(move |auto| unsafe { Ok(outline_with(auto, hwnd)?.into_iter().map(|(c, _)| c).collect()) })
+}
+
+/// Presses the control of `outline` that `which` points at.
+pub fn press_where(hwnd: isize, which: impl FnOnce(&[Control]) -> Option<usize> + Send + 'static) -> Result<(), String> {
+    on_com_thread(move |auto| unsafe {
+        let all = outline_with(auto, hwnd)?;
+        let controls: Vec<Control> = all.iter().map(|(c, _)| c.clone()).collect();
+        let i = which(&controls).ok_or("it is not there any more")?;
+        press_element(&all[i].1, "button")
+    })
+}
+
+unsafe fn outline_with(auto: &IUIAutomation, hwnd: isize) -> Result<Vec<(Control, IUIAutomationElement)>, String> {
+    let e = |e: windows::core::Error| e.to_string();
+    let root = auto.ElementFromHandle(HWND(hwnd)).map_err(e)?;
+    let of = |id: UIA_CONTROLTYPE_ID| auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0));
+    let cond = auto.CreateOrCondition(&of(UIA_GroupControlTypeId).map_err(e)?, &of(UIA_DataItemControlTypeId).map_err(e)?).map_err(e)?;
+    let cond = auto.CreateOrCondition(&cond, &of(UIA_ButtonControlTypeId).map_err(e)?).map_err(e)?;
+    let cache = auto.CreateCacheRequest().map_err(e)?;
+    for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId] {
+        let _ = cache.AddProperty(p);
+    }
+    let arr = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache).map_err(e)?;
+    let mut out = Vec::new();
+    for i in 0..arr.Length().unwrap_or(0).min(3000) {
+        let Ok(el) = arr.GetElement(i) else { continue };
+        let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default().trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let r = el.CachedBoundingRectangle().unwrap_or_default();
+        let id = el.CachedControlType().unwrap_or_default();
+        let kind = if id == UIA_ButtonControlTypeId { "button" } else if id == UIA_GroupControlTypeId { "group" } else { "cell" };
+        out.push((Control { name, kind, rect: (r.left, r.top, r.right, r.bottom) }, el));
+    }
+    Ok(out)
+}
+
 /// Presses the control called `spoken` ("save", "the File menu") in window `hwnd`.
 /// A risky name ("Send", "Delete") comes back as `NeedsConfirm` unless `confirmed`.
 pub fn press_by_name(hwnd: isize, spoken: &str, confirmed: bool) -> Outcome {

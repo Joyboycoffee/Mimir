@@ -58,9 +58,9 @@ from rvc_lib.rmvpe import E2E, MelSpectrogram
 
 VOICE = "bm_lewis"
 # Read by the English voice, Hindi is hard to follow. Measured on 22 Dec with Whisper listening in Hindi to nine
-# sentences: bm_lewis 30-38% of the letters wrong, this mix 11% (much of it spelling); index_rate 0.3 instead of 0.78, as
-# the index holds English sounds only.
-HINDI_VOICE = "bm_george,am_adam"
+# sentences: bm_lewis 30-38% of the letters wrong, a mix of two other English voices 13%, Kokoro's own Hindi voices 4%
+# (spelling). index_rate 0.3 instead of 0.78, as the index holds English sounds only.
+HINDI_VOICES = ("hm_omega,hm_psi", "bm_george,am_adam")
 HINDI_INDEX_RATE = 0.3
 HINDI = re.compile("[\u0900-\u097f]")
 
@@ -109,6 +109,7 @@ class MimirVoiceEngine:
         # the same model with Hindi pronunciation
         try:
             self.hindi_pipe = KPipeline(lang_code="h", model=self.pipe.model, repo_id="hexgrad/Kokoro-82M")
+            self.hindi_voice = self._first_voice(self.hindi_pipe, HINDI_VOICES)
         except Exception as e:  # noqa: BLE001
             self.hindi_pipe = None
             print(f"[MimirTTS] No Hindi pronunciation: {type(e).__name__}: {e}", flush=True)
@@ -157,6 +158,17 @@ class MimirVoiceEngine:
         _ = self.synthesize("Ready.")
         print(f"[MimirTTS] Ready in {time.time() - t0:.2f}s (sr={self.tgt_sr})", flush=True)
 
+    @staticmethod
+    def _first_voice(pipe, voices) -> str:
+        """The first voice whose files are on this PC."""
+        for voice in voices[:-1]:
+            try:
+                pipe.load_voice(voice)
+                return voice
+            except Exception as e:  # noqa: BLE001
+                print(f"[MimirTTS] No voice {voice}: {type(e).__name__}", flush=True)
+        return voices[-1]
+
     def _rmvpe_f0(self, audio_16k: np.ndarray, thred: float = 0.03) -> np.ndarray:
         with torch.inference_mode():
             t = torch.from_numpy(audio_16k).float().to(self.device).unsqueeze(0)
@@ -186,7 +198,7 @@ class MimirVoiceEngine:
         text = text.strip()
         pipe, voice = self.pipe, VOICE
         if self.hindi_pipe is not None and HINDI.search(text):
-            pipe, voice, text, index_rate = self.hindi_pipe, HINDI_VOICE, hindi_text(text), HINDI_INDEX_RATE
+            pipe, voice, text, index_rate = self.hindi_pipe, self.hindi_voice, hindi_text(text), HINDI_INDEX_RATE
         if not text:
             return b""
         with self.lock:

@@ -167,7 +167,7 @@ fn latin(hindi: &str) -> String {
 const SAME: f32 = 0.6;
 
 /// How alike two titles sound, 0 to 1: their consonants, with the pairs speech-to-text mixes up taken as one.
-fn alike(a: &str, b: &str) -> f32 {
+pub(crate) fn alike(a: &str, b: &str) -> f32 {
     let (a, b) = (consonants(a), consonants(b));
     if a.is_empty() || b.is_empty() {
         return if a == b { 1.0 } else { 0.0 };
