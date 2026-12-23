@@ -41,17 +41,33 @@ pub(crate) fn core(s: &str) -> String {
     }
 }
 
-/// The control named in "click Save", "click on the Inbox tab", "press the Send button",
-/// "open the File menu", "go to the Settings tab", "select the Images tab", "tap Next".
+/// `core`, without "I said", "I want you to" and the like in front.
+fn insisted(text: &str) -> String {
+    const INSIST: &[&str] = &[
+        "i want you to ", "i need you to ", "i would like you to ", "i told you to ", "i asked you to ", "i am telling you to ", "im telling you to ",
+        "i said ", "try to ", "try and ", "you can ", "you need to ", "you have to ", "you should ", "no ", "but ", "so ", "also ", "first ", "yeah ",
+    ];
+    let mut c = core(text);
+    while let Some(r) = INSIST.iter().find_map(|i| c.strip_prefix(i)) {
+        c = core(r);
+    }
+    c
+}
+
+/// The control named in "click Save", "click on the Inbox tab", "press the Send button", "press the microphone icon in
+/// the bottom text bar", "open the File menu", "go to the Settings tab", "select the Images tab", "tap Next".
 pub fn parse_click(text: &str) -> Option<String> {
-    let c = core(text);
-    let target = if let Some(r) = c.strip_prefix("click on ").or_else(|| c.strip_prefix("click ")) {
+    const THINGS: &[&str] = &[
+        "button", "buttons", "icon", "icons", "symbol", "logo", "link", "option", "checkbox", "check box", "text box", "box", "field", "menu", "tab",
+    ];
+    let c = insisted(text);
+    let strip = |verbs: &[&str]| verbs.iter().find_map(|v| c.strip_prefix(v));
+    let target = if let Some(r) = strip(&["click on ", "click ", "left click on ", "left click ", "tap on ", "tap "]) {
         r.to_string()
-    } else if let Some(r) = c.strip_prefix("tap on ").or_else(|| c.strip_prefix("tap ")) {
-        r.to_string()
-    } else if let Some(r) = c.strip_prefix("press ").or_else(|| c.strip_prefix("hit ")) {
+    } else if let Some(r) = strip(&["press on ", "press ", "hit ", "push "]) {
         // a key is "press ctrl c"; a control is "press the Save button"
-        if !r.ends_with(" button") {
+        let name = crate::icons::without_place(r);
+        if !THINGS.iter().any(|t| name.ends_with(&format!(" {}", t))) {
             return None;
         }
         r.to_string()
@@ -74,14 +90,115 @@ pub fn parse_click(text: &str) -> Option<String> {
         return None;
     };
     let target = target.trim();
+    let named = crate::icons::without_place(target);
     // "click" alone, "click here", "double click" are pointer clicks (keys.rs)
     if target.is_empty()
-        || matches!(target, "here" | "it" | "that" | "there" | "this" | "the mouse" | "again")
-        || target.split_whitespace().count() > 6
+        || matches!(named.as_str(), "" | "here" | "it" | "that" | "there" | "this" | "the mouse" | "again")
+        || target.split_whitespace().count() > 20
+        || named.split_whitespace().count() > 6
     {
         return None;
     }
     Some(target.to_string())
+}
+
+/// The whole goal is one press, and on what: "Press the microphone in Claude", "Toggle the Wi-Fi switch". None for a key,
+/// and when there is more to do ("click plus three times", "click the search box and type hello").
+pub fn one_press(goal: &str) -> Option<String> {
+    const MORE: &[&str] = &[
+        "and", "then", "type", "write", "enter", "until", "till", "times", "twice", "again", "all", "every", "each", "both", "after", "before", "if", "scroll", "drag",
+        "hold", "double", "right-click", "while", "or",
+    ];
+    const FOR: &[&str] = &[
+        "start", "stop", "turn", "open", "begin", "enable", "disable", "activate", "mute", "unmute", "send", "play", "pause", "show", "hide", "go", "switch", "record",
+        "dictate", "speak", "talk", "use", "see", "get", "make", "save", "close", "submit", "search", "view", "launch",
+    ];
+    let c = insisted(goal);
+    let mut w: Vec<&str> = c.split_whitespace().collect();
+    // "... to start dictating" is what it is for
+    if let Some(at) = (3..w.len().saturating_sub(1)).find(|i| w[*i] == "to" && FOR.contains(&w[i + 1])) {
+        w.truncate(at);
+    }
+    let c = w.join(" ");
+    if let Some(target) = parse_click(&c) {
+        let more = crate::icons::without_place(&target).split(' ').any(|x| MORE.contains(&x));
+        return (!more).then_some(target);
+    }
+    let target = ["press on ", "press ", "hit ", "push ", "tap on ", "tap ", "click on ", "click ", "toggle "].iter().find_map(|v| c.strip_prefix(v))?.trim();
+    let named = crate::icons::without_place(target);
+    let n: Vec<&str> = named.split_whitespace().collect();
+    let a_key = n.last().is_some_and(|x| matches!(*x, "key" | "keys" | "arrow")) || crate::keys::combo_from_spec(&named).is_ok();
+    const NO_NAME: &[&str] = &["it", "that", "this", "them", "these", "those", "one", "here", "there", "the", "a"];
+    let bad = n.is_empty() || n.len() > 6 || a_key || n.iter().any(|x| MORE.contains(x)) || n.iter().all(|x| NO_NAME.contains(x));
+    (!bad).then(|| target.to_string())
+}
+
+/// "Show them.", "Get it": words that say nothing about what to do on the screen (23 Dec: said after a talk, and the screen
+/// agent set out with them).
+pub fn says_too_little(text: &str) -> bool {
+    const VERBS: &[&str] = &["show", "tell", "give", "get", "see", "let", "make", "take", "bring", "look", "watch", "have"];
+    const REST: &[&str] = &[
+        "them", "him", "her", "it", "that", "this", "these", "those", "me", "us", "one", "ones", "too", "also", "there", "here", "the", "all", "to", "up", "at", "again",
+    ];
+    let c = core(text);
+    let w: Vec<&str> = c.split_whitespace().collect();
+    let empty = |list: &[&str]| w.iter().all(|x| list.contains(x) || REST.contains(x));
+    !w.is_empty() && w.len() <= 5 && empty(VERBS)
+}
+
+/// The same for the goal a model gives the screen agent: with no name in it, there is nothing to look for.
+pub fn no_goal(goal: &str) -> bool {
+    const VERBS: &[&str] = &["click", "press", "open", "select", "tap", "hit", "push", "play", "do", "find", "go", "choose", "pick", "display", "on"];
+    says_too_little(goal) || core(goal).split_whitespace().all(|x| VERBS.contains(&x) || says_too_little(x))
+}
+
+/// "Press rename", "select high quality", "open your library": it may be a control of the window in front, if one has
+/// that very name.
+pub fn may_be_a_click(text: &str) -> Option<String> {
+    let c = insisted(text);
+    const VERBS: &[&str] = &[
+        "press on ", "press ", "hit ", "push ", "select ", "choose ", "pick ", "open up ", "open ", "go to ", "go into ", "switch to ", "expand ",
+        "collapse ", "tick ", "untick ", "uncheck ",
+    ];
+    let target = VERBS.iter().find_map(|v| c.strip_prefix(v))?.trim();
+    const NO_NAME: &[&str] = &["it", "that", "this", "them", "these", "those", "one", "here", "there", "again", "everything", "all", "something"];
+    let named = target.split_whitespace().any(|w| !NO_NAME.contains(&w) && !matches!(w, "the" | "a" | "an" | "my" | "to" | "in" | "on" | "up"));
+    (named && target.split_whitespace().count() <= 6).then(|| target.to_string())
+}
+
+/// The window or app he wants in front: "switch to Claude", "go back to Brave", "bring Spotify to the front". `true`
+/// when it can be nothing else; "go to" may also be a page, a folder or a tab.
+pub fn parse_switch(text: &str) -> Option<(String, bool)> {
+    let c = insisted(text);
+    const TO: &[&str] = &[
+        "switch back to ", "switch over to ", "switch me to ", "switch to ", "change over to ", "change to ", "jump back to ", "jump to ", "get back to ",
+        "take me back to ", "bring me back to ", "focus on ", "bring up ", "bring back ", "go back to ", "go over to ",
+    ];
+    const FRONT: &[&str] = &[" to the front", " to front", " in front", " forward", " in the foreground", " to the foreground", " back up", " up"];
+    let (name, sure) = if let Some(r) = TO.iter().find_map(|t| c.strip_prefix(t)) {
+        (r, true)
+    } else if let Some(r) = c.strip_prefix("bring ").or_else(|| c.strip_prefix("put ")) {
+        (FRONT.iter().find_map(|f| r.strip_suffix(f))?, true)
+    } else {
+        (c.strip_prefix("take me to ").or_else(|| c.strip_prefix("go to "))?, false)
+    };
+    let mut w: Vec<&str> = name.split_whitespace().collect();
+    while w.first().is_some_and(|x| matches!(*x, "the" | "my" | "a")) {
+        w.remove(0);
+    }
+    while w.len() > 1 && w.last().is_some_and(|x| matches!(*x, "window" | "app" | "application" | "again" | "instead" | "program")) {
+        w.pop();
+    }
+    // languages, sound, lights and modes are switched too
+    const OTHER: &[&str] = &[
+        "mode", "hindi", "english", "tab", "tabs", "track", "song", "songs", "video", "page", "headphones", "headphone", "earphones", "earbuds",
+        "speaker", "speakers", "bluetooth", "light", "lights", "sleep", "bed", "desktop", "voice", "channel", "that", "this", "it", "one", "last",
+        "next", "previous", "other", "another", "something", "top", "bottom", "start", "end", "work", "homework",
+    ];
+    if w.is_empty() || w.len() > 4 || w.iter().any(|x| OTHER.contains(x)) {
+        return None;
+    }
+    Some((w.join(" "), sure))
 }
 
 /// Endings of a name that can only be something on a screen.
@@ -293,22 +410,18 @@ pub fn is_complete_command(text: &str) -> bool {
     ) {
         return true;
     }
-    if crate::pc::parse_volume_command(&c).is_some() {
+    if crate::pc::parse_volume_command(&c).is_some() || matches!(c.as_str(), "mute" | "unmute") {
         return true;
     }
-    MEDIA.contains(&c.as_str())
+    // "stop", "next" and "play the last song" may go on ("stop the timer", "next tab", "... of the album"), and so may
+    // most of what starts with "play"
+    let open_end = matches!(words[..], ["stop"] | ["next"] | ["previous"]) || words.contains(&"last");
+    crate::media::parse(&c).is_some_and(|(cmd, _)| !open_end && (cmd != crate::media::Cmd::Play || words[0] != "play" || matches!(words[..], ["play"] | ["play", "music"])))
 }
 
-const MEDIA: &[&str] = &[
-    "pause", "pause the music", "pause music", "play", "resume", "resume the music", "play music", "unpause",
-    "stop the music", "stop music", "next song", "next track", "skip", "skip this song", "skip song",
-    "previous song", "previous track", "mute", "unmute",
-];
-
-/// "pause", "next song", "mute": what is playing on this PC, and nothing else. "Stop" alone is the music too.
+/// "pause", "next song", "mute": what is playing on this PC, and nothing else.
 pub fn is_media(text: &str) -> bool {
-    let c = core(text);
-    MEDIA.contains(&c.as_str()) || c == "stop"
+    crate::media::parse(text).is_some() || matches!(core(text).as_str(), "mute" | "unmute")
 }
 
 /// "yes", "no", "yeah, do it", "cancel": a whole answer to a yes-or-no question.
@@ -423,6 +536,80 @@ mod tests {
         assert_eq!(parse_click("open Spotify"), None);
         assert_eq!(parse_click("go to the next tab"), None);
         assert_eq!(parse_click("go to sleep"), None);
+        // 22 Dec: more than six words, and the chat model could not see it
+        assert_eq!(
+            parse_click("Can you click the microphone icon in the bottom text bar?").as_deref(),
+            Some("the microphone icon in the bottom text bar")
+        );
+        for (said, target) in [
+            ("I said click on the microphone icon", "the microphone icon"),
+            ("press the microphone icon in the bottom text bar", "the microphone icon in the bottom text bar"),
+            ("No, I want you to press the second link", "the second link"),
+            ("hit the skip ads button at the bottom right", "the skip ads button at the bottom right"),
+        ] {
+            assert_eq!(parse_click(said).as_deref(), Some(target), "{}", said);
+        }
+        for t in ["click on the thing that I told you about yesterday in the evening", "press the down arrow", "press enter"] {
+            assert_eq!(parse_click(t), None, "{}", t);
+        }
+        // 23 Dec: with the program named as well, it went to the screen agent, which pressed one thing after another
+        for t in [
+            "Press the microphone button in the Claude app that's open in front",
+            "press the microphone icon at the bottom of the app I am in right now",
+            "Can you hit the send button in the bottom text bar of the Claude window that is open right now?",
+        ] {
+            assert!(parse_click(t).is_some(), "{}", t);
+        }
+    }
+
+    #[test]
+    fn goals_that_are_one_press_and_goals_that_say_nothing() {
+        for (goal, target) in [
+            ("Press the microphone button in the Claude app that's open in front", "the microphone button in the claude app thats open in front"),
+            ("Press the microphone in Claude", "the microphone in claude"),
+            ("Click the microphone button to start dictation", "the microphone button"),
+            ("Toggle the Wi-Fi switch", "the wi fi switch"),
+            ("click the second video", "the second video"),
+        ] {
+            assert_eq!(one_press(goal).as_deref(), Some(target), "{}", goal);
+        }
+        for goal in [
+            "Click the plus button three times",
+            "Click the search box and type hello",
+            "press enter",
+            "Press ctrl+l",
+            "press the down arrow",
+            "Click it",
+            "Open the PDF in this folder",
+            "Click next until the video plays",
+        ] {
+            assert_eq!(one_press(goal), None, "{}", goal);
+        }
+        for t in ["Show them.", "Show me", "Show it to me", "Look at that", "Get them, please"] {
+            assert!(says_too_little(t) && no_goal(t), "{}", t);
+        }
+        for t in ["Show my photos", "Play the video", "Do the second one on the list", "Open Brave", "Look at the graph"] {
+            assert!(!says_too_little(t) && !no_goal(t), "{}", t);
+        }
+        // "Click it" may follow "Where is the Save button?": the model knows the name
+        assert!(!says_too_little("Click it") && no_goal("Click it"));
+    }
+
+    #[test]
+    fn what_may_be_a_click_and_what_to_bring_to_the_front() {
+        assert_eq!(may_be_a_click("Press rename.").as_deref(), Some("rename"));
+        assert_eq!(may_be_a_click("Open your library").as_deref(), Some("your library"));
+        for t in ["open it", "select this one", "what is this", "select the first one that you can see on this page"] {
+            assert_eq!(may_be_a_click(t), None, "{}", t);
+        }
+        let to = |t: &str| parse_switch(t);
+        assert_eq!(to("Switch to Claude."), Some(("claude".into(), true)));
+        assert_eq!(to("Can you go back to Brave please?"), Some(("brave".into(), true)));
+        assert_eq!(to("bring the Spotify window to the front"), Some(("spotify".into(), true)));
+        assert_eq!(to("go to YouTube"), Some(("youtube".into(), false)));
+        for t in ["switch to Hindi", "switch to my headphones", "switch to the next tab", "go to sleep", "switch to dark mode", "bring it up", "go to work"] {
+            assert_eq!(to(t), None, "{}", t);
+        }
     }
 
     #[test]

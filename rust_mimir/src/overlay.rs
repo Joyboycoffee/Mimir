@@ -374,34 +374,33 @@ fn time_limit(mode: &Mode, since: Instant, expires: Option<Instant>) -> Option<I
     Some(since + Duration::from_millis(ms))
 }
 
-/// Leaves the pill out of screen captures while it lives (Mimir's own screenshot for a screen question), so
-/// the vision model sees what is under it. The pill itself stays on the screen.
-pub struct OutOfCapture(bool);
+/// Leaves the pill, the numbers and Mimir's pointer out of captures while it lives, so that a screenshot and the text
+/// recognition get what is under them. On the screen they stay.
+pub struct OutOfCapture(Vec<isize>);
 
 impl OutOfCapture {
     pub fn new() -> Self {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
-        let h = PILL_HWND.load(Ordering::Acquire);
-        if h == 0 {
-            return OutOfCapture(false);
-        }
-        let ok = unsafe { SetWindowDisplayAffinity(h as _, WDA_EXCLUDEFROMCAPTURE) != 0 };
-        if ok {
+        let hidden: Vec<isize> = [PILL_HWND.load(Ordering::Acquire) as isize, crate::marks::window(), crate::pointer::window()]
+            .into_iter()
+            .filter(|h| *h != 0 && unsafe { SetWindowDisplayAffinity(*h as _, WDA_EXCLUDEFROMCAPTURE) } != 0)
+            .collect();
+        if !hidden.is_empty() {
             // the change shows from the next frame DWM composes
             unsafe {
                 windows_sys::Win32::Graphics::Dwm::DwmFlush();
                 windows_sys::Win32::Graphics::Dwm::DwmFlush();
             }
         }
-        OutOfCapture(ok)
+        OutOfCapture(hidden)
     }
 }
 
 impl Drop for OutOfCapture {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_NONE};
-        if self.0 {
-            unsafe { SetWindowDisplayAffinity(PILL_HWND.load(Ordering::Acquire) as _, WDA_NONE) };
+        for h in &self.0 {
+            unsafe { SetWindowDisplayAffinity(*h as _, WDA_NONE) };
         }
     }
 }
@@ -1837,7 +1836,7 @@ mod tests {
         snap("7_working");
         {
             let out = OutOfCapture::new();
-            assert!(out.0, "the pill can be left out of captures");
+            assert!(!out.0.is_empty(), "the pill can be left out of captures");
             snap("7b_working_out_of_capture");
         }
         sleep(100);

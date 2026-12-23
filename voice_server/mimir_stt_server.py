@@ -24,20 +24,19 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
 os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 
+import hf_models  # noqa: E402
+
 MODEL_ID = "openai/whisper-large-v3-turbo"
-_HUB = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
-if os.path.isdir(os.path.join(_HUB, "models--openai--whisper-large-v3-turbo")):
-    # downloaded once; no network at start-up
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+hf_models.offline_if_complete(hf_models.HEARING)
 
 import torch  # noqa: E402
+from huggingface_hub import hf_hub_download  # noqa: E402
 from transformers import AutoProcessor, WhisperForConditionalGeneration  # noqa: E402
 
 torch.set_num_threads(2)
 
 SR = 16000
-# Whisper hears 30 s at a time; longer clips are written down window by window
+# Whisper hears 30 s at a time; longer clips are written down window by window (see `windows`)
 WINDOW = 30 * SR
 # Told that it hears English, Whisper writes Hindi titles by ear or even translates them ("Tere Liye" became "for you").
 # A request for a song is heard twice more: with titles of both kinds as the hint, and as Hindi.
@@ -46,6 +45,20 @@ SONG_HINT = (
     "Play Ae Dil Hai Mushkil on Spotify. Play Shape of You. Play Ilahi, Zaalima, Janam Janam."
 )
 SONG_HINT_HINDI = "प्ले तुम ही हो ऑन स्पॉटिफाई। प्ले कबीरा।"
+
+
+def windows(audio: np.ndarray) -> list[np.ndarray]:
+    """The clip in pieces of up to 30 s. Each ends in the quietest moment of its last 6 s, so no word is cut in two."""
+    pieces, start, step = [], 0, SR // 10
+    while len(audio) - start > WINDOW:
+        end = start + WINDOW
+        level = [float(np.square(audio[i:i + 2 * step]).sum()) for i in range(end - 6 * SR, end - 2 * step + 1, step)]
+        cut = end - 6 * SR + int(np.argmin(level)) * step + step
+        pieces.append(audio[start:cut])
+        start = cut
+    if len(audio) - start >= SR // 4 or not pieces:
+        pieces.append(audio[start:])  # not a sliver at the end of a long clip
+    return pieces
 
 
 class Whisper:
@@ -58,6 +71,13 @@ class Whisper:
         self.prompt_cache = {}
         self.processor = None
         self.model = None
+
+    def fetch(self):
+        """Gets the model (1.6 GB) if it is not on this PC. Before `load`, because the voice has to wait for that one."""
+        try:
+            hf_hub_download(MODEL_ID, "model.safetensors")
+        except Exception as e:  # noqa: BLE001
+            print(f"[MimirSTT] the model could not be fetched: {type(e).__name__}: {e}", flush=True)
 
     def load(self):
         try:
@@ -107,12 +127,7 @@ class Whisper:
 
     def transcribe(self, audio: np.ndarray, prompt: str) -> str:
         with self.lock:
-            parts = []
-            for start in range(0, max(len(audio), 1), WINDOW):
-                chunk = audio[start:start + WINDOW]
-                if len(chunk) < SR // 4 and parts:
-                    break  # a sliver at the end of a long clip
-                parts.append(self._window(chunk, prompt))
+            parts = [self._window(piece, prompt) for piece in windows(audio)]
             return " ".join(p for p in parts if p).strip()
 
     def song(self, audio: np.ndarray) -> tuple[str, str]:

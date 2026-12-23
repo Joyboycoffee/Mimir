@@ -241,10 +241,7 @@ fn parse_words(s: &str) -> Option<Parsed> {
         "bookmark this" | "bookmark this page" | "bookmark the page" | "bookmark it" => {
             keys(&[CTRL], 0x44, "bookmark", false)
         }
-        "switch apps" | "switch app" | "switch window" | "switch windows" | "alt tab"
-        | "switch to the other app" | "switch to the last app" | "previous app" | "go to the previous app" => {
-            keys(&[ALT], TAB, "switch apps", false)
-        }
+        _ if is_app_switch(s) => keys(&[ALT], TAB, "switch apps", false),
         "go to the top" | "go to the top of the page" | "top of the page" | "back to the top" | "to the top"
         | "jump to the top" | "take me to the top" | "all the way up" | "go all the way up" | "go back to the top"
         | "go up to the top" | "go to the start of the page" | "start of the page" => to_end(false),
@@ -300,6 +297,27 @@ fn parse_words(s: &str) -> Option<Parsed> {
         }
         _ => None,
     }
+}
+
+/// The window that was in front before: "switch applications", "go to the other window", "switch between the two
+/// apps", "there are only two applications open, please switch" (23 Dec: the chat model said "doing it now").
+fn is_app_switch(s: &str) -> bool {
+    if matches!(s, "alt tab" | "switch back") {
+        return true;
+    }
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    const WINDOWS: &[&str] = &["app", "apps", "application", "applications", "window", "windows", "program", "programs"];
+    const VERBS: &[&str] = &["switch", "toggle", "flip", "change", "swap"];
+    const OTHER: &[&str] = &["other", "last", "previous", "next", "second", "two", "both", "another", "different"];
+    const BESIDES: &[&str] = &[
+        "go", "jump", "move", "get", "take", "me", "back", "to", "the", "my", "between", "these", "those", "a", "one", "from", "of", "there", "are",
+        "is", "only", "just", "i", "have", "open", "opened", "and", "now", "please", "current", "over", "it", "so", "running", "right",
+    ];
+    let known = words.iter().all(|w| [WINDOWS, VERBS, OTHER, BESIDES].iter().any(|l| l.contains(w)));
+    // "is the other app open?" and "open the next program" ask for something else
+    const STARTS: &[&str] = &["go", "jump", "move", "get", "take", "back", "to", "the", "other", "next", "previous", "last", "second"];
+    known && has(WINDOWS) && (has(VERBS) || has(OTHER) && STARTS.contains(&words[0]))
 }
 
 /// Text in the box in front: "delete everything I wrote", "backspace everything", "remove everything from
@@ -407,7 +425,7 @@ fn parse_window(s: &str) -> Option<Parsed> {
     })?;
     let everything = words.iter().any(|w| matches!(*w, "all" | "everything" | "windows"));
     const OK: &[&str] = &[
-        "it", "this", "that", "the", "window", "app", "button", "press", "click", "hit", "tap", "current", "down",
+        "it", "this", "that", "the", "window", "screen", "app", "button", "press", "click", "hit", "tap", "current", "down",
         "all", "everything", "windows", "minimize", "minimise", "minimized", "minimised", "maximize", "maximise",
         "maximized", "maximised", "unmaximize", "unmaximise", "restore",
     ];
@@ -501,6 +519,17 @@ fn parse_scroll(s: &str) -> Option<Parsed> {
             }
             "end" => {
                 down = Some(true);
+                all_the_way = true;
+            }
+            // "to the water" was "to the bottom" (22 Dec), and "to the stop" is "to the top"
+            "water" | "button" | "bottle" | "butter" | "border" | "bottoms" | "boredom" | "botham"
+                if i > 0 && matches!(words[i - 1], "the" | "to") && down != Some(false) =>
+            {
+                down = Some(true);
+                all_the_way = true;
+            }
+            "stop" | "tap" | "talk" | "tops" | "tub" if i > 0 && matches!(words[i - 1], "the" | "to") && down != Some(true) => {
+                down = Some(false);
                 all_the_way = true;
             }
             "start" | "beginning" => {
@@ -884,15 +913,67 @@ pub fn cursor_pos() -> (i32, i32) {
     (p.x, p.y)
 }
 
-/// Moves the pointer to (x, y) and clicks there.
+/// The user's mouse while Mimir has it.
+#[derive(Clone, Copy, Default)]
+struct Lent {
+    /// `MouseBack`s that are open
+    held: u32,
+    home: (i32, i32),
+    /// Where Mimir put it last
+    left: Option<(i32, i32)>,
+}
+
+thread_local! {
+    static LENT: std::cell::Cell<Lent> = const { std::cell::Cell::new(Lent { held: 0, home: (0, 0), left: None }) };
+}
+
+/// A click needs the user's own mouse for a moment. It goes back to where it was when this is dropped, unless the user has
+/// moved it since. One inside another counts as one: the screen agent keeps the mouse until it is done, as some menus
+/// close when it leaves them.
+pub struct MouseBack;
+
+impl MouseBack {
+    pub fn new() -> Self {
+        let l = LENT.get();
+        LENT.set(if l.held == 0 { Lent { held: 1, home: cursor_pos(), left: None } } else { Lent { held: l.held + 1, ..l } });
+        MouseBack
+    }
+}
+
+impl Drop for MouseBack {
+    fn drop(&mut self) {
+        let l = LENT.get();
+        LENT.set(Lent { held: l.held.saturating_sub(1), ..l });
+        if l.held > 1 || cfg!(test) {
+            return;
+        }
+        if let Some((x, y)) = l.left {
+            let (cx, cy) = cursor_pos();
+            if (cx - x).abs() <= 48 && (cy - y).abs() <= 48 {
+                unsafe { SetCursorPos(l.home.0, l.home.1) };
+            }
+        }
+    }
+}
+
+fn take_mouse_to(x: i32, y: i32) {
+    unsafe { SetCursorPos(x, y) };
+    LENT.set(Lent { left: Some((x, y)), ..LENT.get() });
+}
+
+/// Clicks at (x, y), and gives the mouse back.
 pub fn click_at(x: i32, y: i32, kind: ClickKind) {
     if cfg!(test) {
         return;
     }
+    let _mouse = MouseBack::new();
+    crate::pointer::go_to(x, y);
     wait_modifiers_released();
-    unsafe { SetCursorPos(x, y) };
+    take_mouse_to(x, y);
     std::thread::sleep(Duration::from_millis(40));
     perform(&Act::Click(kind));
+    // a program looks where the mouse is when the click reaches it
+    std::thread::sleep(Duration::from_millis(130));
 }
 
 /// Wheel notches over (x, y): positive scrolls down.
@@ -900,9 +981,12 @@ pub fn scroll_at(x: i32, y: i32, notches: i32) {
     if cfg!(test) {
         return;
     }
-    unsafe { SetCursorPos(x, y) };
+    let _mouse = MouseBack::new();
+    crate::pointer::go_to(x, y);
+    take_mouse_to(x, y);
     std::thread::sleep(Duration::from_millis(30));
     perform(&Act::Scroll(notches));
+    std::thread::sleep(Duration::from_millis(100));
 }
 
 /// The class of window `hwnd` ("CabinetWClass" is File Explorer).
@@ -984,6 +1068,7 @@ pub fn perform(act: &Act) {
             }
         }
         Act::Click(kind) => {
+            crate::pointer::press(*kind);
             let (down, up) = match kind {
                 ClickKind::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
                 ClickKind::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
@@ -1242,6 +1327,43 @@ mod tests {
         assert_eq!(act("Press Windows key."), Some(Act::Keys(combo(&[], WIN), 1)));
         assert_eq!(act("minimize the meeting notes"), None);
         assert_eq!(act("reopen the closed tab"), Some(Act::Keys(combo(&[CTRL, SHIFT], 0x54), 1)));
+    }
+
+    /// 22 and 23 Dec, neutral wording.
+    #[test]
+    fn misheard_ends_and_the_other_window() {
+        for t in ["Scroll down to the water.", "scroll to the button", "Scroll down to the bottle", "scroll all the way to the border"] {
+            assert_eq!(act(t), Some(Act::Scroll(TO_END)), "{}", t);
+        }
+        for t in ["Scroll up to the stop.", "scroll up to the talk", "scroll to the tap"] {
+            assert_eq!(act(t), Some(Act::Scroll(-TO_END)), "{}", t);
+        }
+        assert_eq!(act("scroll down to the pictures"), None);
+        let other = Some(Act::Keys(combo(&[ALT], TAB), 1));
+        for t in [
+            "Switch Applications.",
+            "switch apps",
+            "Switch between the two windows.",
+            "Go to the other window.",
+            "switch back to the last application",
+            "There are only two applications open. Please switch.",
+            "next window",
+            "switch back",
+        ] {
+            assert_eq!(act(t), other, "{}", t);
+        }
+        for t in [
+            "Is the other app running?",
+            "I have two windows open",
+            "open another app",
+            "close the other window",
+            "switch the light on",
+            "switch to the other light",
+            "close both windows",
+            "change the song",
+        ] {
+            assert_ne!(act(t), other, "{}", t);
+        }
     }
 
     #[test]

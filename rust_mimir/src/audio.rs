@@ -1,11 +1,14 @@
 //! Native Windows WASAPI mic capture + WASAPI speaker playback + raw RMS endpointing + Mimir local voice synthesis.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use crate::ear;
 use crate::pcsound::{self, PcSound};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, OnceLock};
@@ -211,9 +214,12 @@ extern "system" {
 
 /// True while Mimir is speaking a reply (speak_mimir, including its Piper fallback).
 static SPEAKING: AtomicBool = AtomicBool::new(false);
-/// Set by a Page Up tap while Mimir speaks. The reply stops at once, and any further speech this turn is
-/// skipped until the next listen takes the cut (take_speech_cut), so Mimir never talks over the user.
+/// Set by a Page Up tap or a "Hey Mimir" (`ear`) while Mimir speaks. The reply stops at once, and any further speech
+/// this turn is skipped until the next listen takes the cut (take_speech_cut), so Mimir never talks over the user.
 static SPEECH_CUT: AtomicBool = AtomicBool::new(false);
+/// Tests that cut his speech take turns: there is one `SPEECH_CUT`.
+#[cfg(test)]
+pub static ONE_TALKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A command is being recorded right now (after the wake word or a Page Up tap).
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -221,15 +227,35 @@ static RECORDING: AtomicBool = AtomicBool::new(false);
 static RECORD_CANCEL: AtomicBool = AtomicBool::new(false);
 /// The last recording ended because of RECORD_CANCEL; the caller takes it with take_record_cancelled.
 static RECORD_WAS_CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The next Page Up tap keeps this listening open: he was called by name and the request has not begun. The user taps as
+/// well when he thinks he was not heard, and that used to throw the listening away (six times on 22 and 23 Dec).
+static TAP_KEEPS: AtomicBool = AtomicBool::new(false);
+/// Set by such a tap: the listening begins anew.
+static RECORD_AFRESH: AtomicBool = AtomicBool::new(false);
+/// Tests that record take turns: there is one of each of these marks.
+#[cfg(test)]
+pub static ONE_RECORDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Page Up tap: if Mimir is recording a command, cancel it. Returns whether it was recording.
-pub fn cancel_recording_if_active() -> bool {
-    if RECORDING.load(Ordering::SeqCst) {
-        RECORD_CANCEL.store(true, Ordering::SeqCst);
-        true
-    } else {
-        false
+/// What a Page Up tap did to the command that is being recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Tap {
+    /// Nothing is being recorded
+    Idle,
+    KeptOpen,
+    Cancelled,
+}
+
+/// Page Up tap while Mimir records a command: right after "Hey Mimir" it means "I am talking to you", later "never mind".
+pub fn tap_while_recording() -> Tap {
+    if !RECORDING.load(Ordering::SeqCst) {
+        return Tap::Idle;
     }
+    if TAP_KEEPS.swap(false, Ordering::SeqCst) {
+        RECORD_AFRESH.store(true, Ordering::SeqCst);
+        return Tap::KeptOpen;
+    }
+    RECORD_CANCEL.store(true, Ordering::SeqCst);
+    Tap::Cancelled
 }
 
 /// Whether the last recording was cancelled by a Page Up tap. Clears the mark.
@@ -242,7 +268,13 @@ impl Drop for RecordingGuard {
     fn drop(&mut self) {
         RECORDING.store(false, Ordering::SeqCst);
         RECORD_CANCEL.store(false, Ordering::SeqCst);
+        TAP_KEEPS.store(false, Ordering::SeqCst);
     }
+}
+
+/// Whether Mimir is speaking right now (from making the first sentence to the end of the last).
+pub fn is_speaking() -> bool {
+    SPEAKING.load(Ordering::SeqCst)
 }
 
 /// Page Up tap: if Mimir is speaking, cut the speech short. Returns whether it was speaking.
@@ -270,10 +302,10 @@ pub fn take_speech_cut() -> bool {
     SPEECH_CUT.swap(false, Ordering::SeqCst)
 }
 
-struct SpeakingGuard;
+pub(crate) struct SpeakingGuard;
 
 impl SpeakingGuard {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         SPEAKING.store(true, Ordering::SeqCst);
         SpeakingGuard
     }
@@ -287,19 +319,21 @@ impl Drop for SpeakingGuard {
 
 /// Play mono float PCM directly over the default Windows sound device via bounded winmm waveOut.
 pub fn play_f32_wasapi(mono_pcm: &[f32], src_sr: u32) -> Result<(), String> {
-    play_waveout(mono_pcm, src_sr, None)
+    play_waveout(mono_pcm, src_sr, None, None)
 }
 
-/// Speech playback: like play_f32_wasapi, but stops within a few ms when Page Up cuts the speech.
+/// Speech playback: like play_f32_wasapi, but stops within a few ms when Page Up or "Hey Mimir" cuts the speech.
 /// Chimes keep using play_f32_wasapi, so the listening tune after a cut still plays in full.
-fn play_speech(mono_pcm: &[f32], src_sr: u32) -> Result<(), String> {
+/// `named`: Mimir says his own name in it.
+fn play_speech(mono_pcm: &[f32], src_sr: u32, named: bool) -> Result<(), String> {
     if speech_was_cut() {
         return Ok(());
     }
-    play_waveout(mono_pcm, src_sr, Some(&SPEECH_CUT))
+    play_waveout(mono_pcm, src_sr, Some(&SPEECH_CUT), Some(named))
 }
 
-fn play_waveout(mono_pcm: &[f32], src_sr: u32, stop: Option<&AtomicBool>) -> Result<(), String> {
+/// `speech`: this is Mimir's voice (and whether he says his name), so the ear listens for "Hey Mimir" meanwhile.
+fn play_waveout(mono_pcm: &[f32], src_sr: u32, stop: Option<&AtomicBool>, speech: Option<bool>) -> Result<(), String> {
     if mono_pcm.is_empty() {
         return Ok(());
     }
@@ -348,6 +382,9 @@ fn play_waveout(mono_pcm: &[f32], src_sr: u32, stop: Option<&AtomicBool>) -> Res
             waveOutClose(hwo);
             return Err(format!("waveOutWrite failed ({})", w_rc));
         }
+        if let Some(named) = speech {
+            ear::plays(mono_pcm, src_sr, named);
+        }
 
         let expected_ms = ((mono_pcm.len() as u64 * 1000) / src_sr.max(1) as u64) + 1500;
         let deadline = Instant::now() + Duration::from_millis(expected_ms);
@@ -357,6 +394,9 @@ fn play_waveout(mono_pcm: &[f32], src_sr: u32, stop: Option<&AtomicBool>) -> Res
                 cut = true;
                 break;
             }
+            if speech.is_some() {
+                ear::poll();
+            }
             std::thread::sleep(Duration::from_millis(4));
         }
         // Brief tail settle before returning to capture; after a cut, waveOutReset silences it at once
@@ -364,6 +404,9 @@ fn play_waveout(mono_pcm: &[f32], src_sr: u32, stop: Option<&AtomicBool>) -> Res
             std::thread::sleep(Duration::from_millis(15));
         }
         waveOutReset(hwo);
+        if cut && speech.is_some() {
+            ear::stops();
+        }
         waveOutUnprepareHeader(hwo, &mut hdr, hdr_sz);
         waveOutClose(hwo);
     }
@@ -380,7 +423,7 @@ pub fn play_f32_wasapi_async(mono_pcm: Vec<f32>, src_sr: u32) {
 /// `play_f32_wasapi_async` that stops at once when `hush` is set.
 pub fn play_chime_async(mono_pcm: Vec<f32>, src_sr: u32, hush: std::sync::Arc<AtomicBool>) {
     std::thread::spawn(move || {
-        let _ = play_waveout(&mono_pcm, src_sr, Some(&hush));
+        let _ = play_waveout(&mono_pcm, src_sr, Some(&hush), None);
     });
 }
 
@@ -452,8 +495,15 @@ pub fn format_for_speech(text: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
+    // a helpline is dialled digit by digit, and read out that way
+    if out.contains(HELPLINE[0].0) {
+        out = HELPLINE.iter().fold(out, |t, (written, spoken)| t.replace(written, spoken));
+    }
     out
 }
+
+/// As written, and as spoken: the voice spells "MANAS" wrong.
+const HELPLINE: [(&str, &str); 3] = [("14416", "1 4 4 1 6"), ("112", "1 1 2"), ("Tele-MANAS", "Telly Maanas")];
 
 fn split_tts_chunks(spoken: &str) -> Vec<String> {
     let trimmed = spoken.trim();
@@ -522,13 +572,18 @@ fn split_tts_chunks(spoken: &str) -> Vec<String> {
     }
 }
 
-fn fetch_tts_pcm(voice_port: u16, spoken_chunk: &str) -> Option<(Vec<f32>, u32)> {
+/// `pace`: how fast to say it, when that is not the usual.
+fn fetch_tts_pcm(voice_port: u16, spoken_chunk: &str, pace: Option<f32>) -> Option<(Vec<f32>, u32)> {
     let url = format!("http://127.0.0.1:{}/tts", voice_port);
+    let mut body = serde_json::json!({"text": spoken_chunk});
+    if let Some(p) = pace {
+        body["speed"] = serde_json::json!(p);
+    }
     let resp = shared_tts_agent()
         .post(&url)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(10))
-        .send_json(serde_json::json!({"text": spoken_chunk}))
+        .send_json(body)
         .ok()?;
     let sr: u32 = resp
         .header("X-Sample-Rate")
@@ -559,7 +614,14 @@ pub fn take_first_audio() -> Option<Instant> {
 
 /// The words of a sentence as written (the pronunciation fixes undone), for the pill.
 fn caption(chunk: &str) -> String {
-    chunk.replace(&crate::personal::get().name_spoken, crate::personal::me()).replace("Mee-meer", "Mimir")
+    let shown = chunk.replace(&crate::personal::get().name_spoken, crate::personal::me()).replace("Mee-meer", "Mimir");
+    HELPLINE.iter().fold(shown, |t, (written, spoken)| t.replace(spoken, written))
+}
+
+/// Whether Mimir says his own name in this sentence.
+fn says_mimir(spoken: &str) -> bool {
+    let t = spoken.to_lowercase();
+    ["mimir", "mee-meer", "मिमिर", "मीमिर", "मीमीर", "मिमीर"].iter().any(|n| t.contains(n))
 }
 
 struct SpeechDone;
@@ -591,6 +653,7 @@ pub fn speak_mimir_after(
     }
     // Counts as speaking from synthesis on, so a tap while the voice is still being made also cuts it
     let _speaking = SpeakingGuard::start();
+    ear::talk_starts();
     let _done = SpeechDone;
     crate::overlay::speech_started(text);
     *FIRST_AUDIO.lock().unwrap() = None;
@@ -599,12 +662,13 @@ pub fn speak_mimir_after(
     let shown: Vec<String> = chunks.iter().map(|c| caption(c)).collect();
     let (tx, rx) = mpsc::sync_channel::<(usize, Option<(Vec<f32>, u32)>)>(4);
     let to_make = chunks.clone();
+    let pace = crate::feel::pace(text);
     std::thread::spawn(move || {
         for (i, ch) in to_make.iter().enumerate() {
             if speech_was_cut() {
                 break;
             }
-            let pcm = fetch_tts_pcm(voice_port, ch);
+            let pcm = fetch_tts_pcm(voice_port, ch, pace);
             let failed_first = i == 0 && pcm.is_none();
             if tx.send((i, pcm)).is_err() || failed_first {
                 break;
@@ -615,6 +679,7 @@ pub fn speak_mimir_after(
 
     // Short waits instead of a blocking recv, so a cut while the next sentence is still being made counts
     while !speech_was_cut() {
+        ear::poll();
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok((i, Some((pcm, sr)))) => {
                 {
@@ -624,7 +689,7 @@ pub fn speak_mimir_after(
                     }
                 }
                 crate::overlay::speaking(&shown, i, &pcm, sr);
-                play_speech(&pcm, sr)?;
+                play_speech(&pcm, sr, says_mimir(&chunks[i]))?;
             }
             // The voice server failed on the first sentence: Piper says the whole reply
             Ok((0, None)) => {
@@ -669,7 +734,7 @@ pub fn speak_piper_ryan(piper_exe: &str, model_onnx: &str, text: &str) -> Result
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
         .collect();
-    play_speech(&mono, 22050)
+    play_speech(&mono, 22050, says_mimir(text))
 }
 
 const MIMIR_MIC_BOOST: f32 = 2.0;
@@ -683,6 +748,15 @@ pub struct SoftMicAgc {
     peak_env: f32,
     smooth_gain: f32,
     pub baseline_raw_rms: f32,
+}
+
+thread_local! {
+    /// How loud the room is while nobody talks, as this thread heard it last
+    static ROOM_LEVEL: Cell<f32> = const { Cell::new(0.0006) };
+}
+
+pub fn room_level() -> f32 {
+    ROOM_LEVEL.with(Cell::get)
 }
 
 impl SoftMicAgc {
@@ -730,6 +804,7 @@ impl SoftMicAgc {
         if raw_rms < (self.baseline_raw_rms * 1.75).max(0.0028) {
             self.baseline_raw_rms =
                 (0.985 * self.baseline_raw_rms + 0.015 * raw_rms).clamp(0.00025, 0.0085);
+            ROOM_LEVEL.with(|r| r.set(self.baseline_raw_rms));
         }
 
         let eff_env = chunk_peak.min((raw_rms * 2.8).max(self.baseline_raw_rms * 2.5));
@@ -799,7 +874,8 @@ pub fn is_soft_wake(wake_rms: f32, noise_est: f32) -> bool {
 pub struct MicStream {
     _stream: cpal::Stream,
     pub device_name: String,
-    pub rx: mpsc::Receiver<Vec<f32>>,
+    /// Shared with `ear`, which takes the sound while Mimir talks
+    pub rx: Rc<mpsc::Receiver<Vec<f32>>>,
 }
 
 pub fn open_wasapi_16k() -> Result<MicStream, String> {
@@ -897,11 +973,15 @@ pub fn open_wasapi_16k() -> Result<MicStream, String> {
     Ok(MicStream {
         _stream: stream,
         device_name,
-        rx,
+        rx: Rc::new(rx),
     })
 }
 
+/// Throws away what the microphone heard while Mimir was talking. With the ear on, it is listened to instead.
 pub fn drain_mic(rx: &mpsc::Receiver<Vec<f32>>, dur: Duration) {
+    if ear::goes_on() {
+        return;
+    }
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline {
         if rx.recv_timeout(Duration::from_millis(20)).is_err() {
@@ -1080,6 +1160,8 @@ pub struct EarlyEnd {
     pub is_switch: fn(&str, bool) -> bool,
     /// Whether the words are just the wake word, so the command is still to come
     pub only_wake: fn(&str) -> bool,
+    /// Whether there is no request in the words ("So ...", a cough): the wait for one goes on
+    pub nothing: fn(&str) -> bool,
     /// Whether the words around a wake word hold a request, when nothing more was said after the tune
     pub holds_request: fn(&str) -> bool,
     /// A quick look with the speech-to-text on this PC, for "Hey Mimir, stop" (None: not running)
@@ -1143,6 +1225,13 @@ const TUNE_AFTER_CHUNKS: usize = 3;
 const SHORT_COMMAND_CHUNKS: usize = 3;
 /// The tune waits for that look until the pause is 0.64 s long.
 const QUICK_LOOK_CHUNKS: usize = 8;
+/// A recording may take a minute while the end of it can be heard: two long questions were cut off after 16 s on 23 Dec.
+/// 16 s stay the most when the room was loud before the wake word (a film may never pause), and when there was not even a
+/// pause for breath.
+const LONG_RECORDING_MS: u64 = 60_000;
+const BREATH_CHUNKS: usize = 3;
+/// After "So ..." or a cough the wait for the request goes on for at least this long, twice at the most.
+const GO_ON_MS: u64 = 3000;
 
 /// The peak normalisation every recording gets before it is transcribed (quiet USB mic speech made loud).
 pub fn normalize_recording(samples: &mut [f32]) {
@@ -1194,19 +1283,25 @@ fn record_command_core(
     // time is counted in audio, not on the clock, so a backlog in the microphone queue changes nothing
     let mut now_ms = 0u64;
     let mut wait_until = wait_secs * 1000;
-    let hard_limit = (wait_secs + 12) * 1000;
+    let short_limit = (wait_secs + 12) * 1000;
+    let (mut hard_limit, mut long_limit) = (short_limit, LONG_RECORDING_MS);
+    let calm = wake.map_or(true, |w| w.before <= noise_est * 2.5);
+    let mut longest_pause = 0usize;
     let max_preroll_samples = ((echo_guard_chunks + 3) * 1280).max(3840);
     let trim_preroll_samples = ((echo_guard_chunks + 2) * 1280).max(2560);
     RECORD_CANCEL.store(false, Ordering::SeqCst);
     RECORD_WAS_CANCELLED.store(false, Ordering::SeqCst);
+    RECORD_AFRESH.store(false, Ordering::SeqCst);
+    TAP_KEEPS.store(wake.is_some(), Ordering::SeqCst);
     RECORDING.store(true, Ordering::SeqCst);
     let _recording = RecordingGuard;
     let wake_rms = wake.map(|w| w.word);
     let soft_wake = wake_rms.map_or(false, |w| is_soft_wake(w, noise_est));
     let backdrop = wake.map_or(0.0, |w| w.backdrop(noise_est));
     let mut onset_len = 0usize;
-    // The tune can be heard until this chunk
+    // The tune can be heard until this chunk, and when it began
     let mut guard_until = echo_guard_chunks;
+    let mut tune_at: Option<usize> = None;
     // While the wake word is still ending: chunks as loud as the word, and quiet ones in a row
     let mut in_word = wake.is_some();
     let (mut word_loud, mut word_quiet) = (0usize, if wake.map_or(false, |w| w.over) { TUNE_AFTER_CHUNKS } else { 0 });
@@ -1219,11 +1314,36 @@ fn record_command_core(
     // The voice counts from here: the wake word before the tune is not the command
     let mut voice_from = 0usize;
     let (mut looked_back, mut found_around) = (false, false);
+    // The wait for the request goes on, for at least so many more ms
+    let mut go_on: Option<u64> = None;
+    let (mut went_on, mut tapped) = (0usize, false);
 
     while now_ms < hard_limit {
         if RECORD_CANCEL.swap(false, Ordering::SeqCst) {
             RECORD_WAS_CANCELLED.store(true, Ordering::SeqCst);
             return None;
+        }
+        let tap = RECORD_AFRESH.swap(false, Ordering::SeqCst);
+        if tap {
+            // Page Up right after "Hey Mimir": the tune and the wait for the request begin anew
+            (go_on, tapped) = (Some(wait_secs * 1000), true);
+        }
+        if let Some(more) = go_on.take() {
+            if std::mem::take(&mut in_word) {
+                quick = None;
+            }
+            (one_breath, speech_started, speech_peak_rms) = (false, false, 0.0);
+            (speech_chunks, silence_chunks, resume_streak, attempts, onset_len) = (0, 0, 0, 0, 0);
+            (pending, ready, snap_at) = (None, None, None);
+            recorded.drain(0..recorded.len().saturating_sub(1280));
+            voice_from = mic20.len() / 4;
+            (wait_until, hard_limit, long_limit) = (wait_until.max(now_ms + more), now_ms + short_limit, now_ms + LONG_RECORDING_MS);
+            TAP_KEEPS.store(wake.is_some() && !tapped, Ordering::SeqCst);
+            if let Some(w) = wake.filter(|_| tap && tune_at.map_or(true, |at| chunk_idx > at + echo_guard_chunks)) {
+                (w.tune)(true);
+                tune_at = Some(chunk_idx);
+                guard_until = chunk_idx + echo_guard_chunks;
+            }
         }
         if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {
             return None;
@@ -1246,6 +1366,7 @@ fn record_command_core(
                 in_word = false;
                 quick = None;
                 (w.tune)(true);
+                tune_at = Some(chunk_idx);
                 guard_until = chunk_idx + echo_guard_chunks;
                 wait_until = now_ms + wait_secs * 1000;
                 voice_from = mic20.len() / 4;
@@ -1253,7 +1374,7 @@ fn record_command_core(
                 recorded.drain(0..keep);
             }
         }
-        let mut raw_chunk = match rx.recv_timeout(Duration::from_millis(200)) {
+        let mut raw_chunk = match ear::next_chunk(rx, Duration::from_millis(200)) {
             Ok(c) => c,
             Err(_) => {
                 now_ms += 200;
@@ -1404,6 +1525,11 @@ fn record_command_core(
             silence_chunks += 1;
             // User-required 2.00s (25 x 80ms chunks) of trailing silence before processing
             if silence_chunks >= END_PAUSE_CHUNKS {
+                if speech_chunks < min_speech_chunks && now_ms < wait_until {
+                    // only a click or a breath: the request is still to come
+                    go_on = Some(0);
+                    continue;
+                }
                 break;
             }
         }
@@ -1413,6 +1539,16 @@ fn record_command_core(
             if quiet_for >= END_PAUSE_CHUNKS {
                 break;
             }
+        }
+        // the request has begun (more than the end of a slow "Hey Mimir"): from here on a tap means "never mind"
+        if speech_started && speech_chunks >= min_speech_chunks && !(one_breath && speech_chunks <= ONE_BREATH_CHUNKS + 2) {
+            TAP_KEEPS.store(false, Ordering::SeqCst);
+        }
+        longest_pause = longest_pause.max(silence_chunks);
+        // the same noise again and again is no long question
+        let only_noise = || early.is_some_and(|e| ready.as_ref().is_some_and(|(w, _)| (e.nothing)(w)));
+        if now_ms >= hard_limit && hard_limit < long_limit && calm && speech_started && longest_pause >= BREATH_CHUNKS && !only_noise() {
+            hard_limit = long_limit;
         }
         if soft_wake && speech_started && recorded.len() >= onset_len + 16000 * 10 {
             break;
@@ -1454,6 +1590,12 @@ fn record_command_core(
                     if whole {
                         ended_early = true;
                         break;
+                    }
+                    if !one_breath && went_on < 2 && (e.nothing)(words) {
+                        crate::log(&format!("No request yet ('{}'), still listening", words.trim()));
+                        went_on += 1;
+                        go_on = Some(GO_ON_MS);
+                        continue;
                     }
                     // the wake word just ended slowly and nothing followed it: the tune, then the command
                     if one_breath && speech_chunks <= ONE_BREATH_CHUNKS + 2 && (e.only_wake)(words) {
@@ -1553,6 +1695,7 @@ pub fn trim_trailing_silence_for_stt(samples: &[f32]) -> &[f32] {
 
 #[cfg(test)]
 mod tests {
+    use super::PcSound;
     use super::{
         cut_speech_if_speaking, play_f32_wasapi, play_speech, record_command_raw, record_command_raw_guarded_early,
         speech_was_cut, split_tts_chunks, take_speech_cut, trim_trailing_silence_for_stt, EarlyEnd, SoftMicAgc,
@@ -1564,13 +1707,14 @@ mod tests {
 
     #[test]
     fn test_page_up_cut_stops_speech_and_holds_until_next_listen() {
+        let _turn = super::ONE_TALKS.lock();
         assert!(!cut_speech_if_speaking(), "nothing is being spoken, so a tap only asks to listen");
         let speaking = SpeakingGuard::start();
         take_speech_cut();
         // 3 s of silence played as speech (inaudible); a tap 150 ms in must end it well before 3 s
         let pcm = vec![0.0f32; 16000 * 3];
         let t0 = Instant::now();
-        let player = std::thread::spawn(move || play_speech(&pcm, 16000));
+        let player = std::thread::spawn(move || play_speech(&pcm, 16000, false));
         std::thread::sleep(Duration::from_millis(150));
         assert!(cut_speech_if_speaking());
         let _ = player.join().unwrap(); // Err only when the machine has no output device
@@ -1579,7 +1723,7 @@ mod tests {
         // The cut stays until a listen takes it: later speech in the same turn is skipped at once
         assert!(speech_was_cut());
         let t1 = Instant::now();
-        assert!(play_speech(&vec![0.0f32; 16000 * 2], 16000).is_ok());
+        assert!(play_speech(&vec![0.0f32; 16000 * 2], 16000, false).is_ok());
         assert!(t1.elapsed() < Duration::from_millis(100));
         assert!(take_speech_cut());
         assert!(!speech_was_cut());
@@ -1615,6 +1759,15 @@ mod tests {
         assert!(r_tone > r_rumble * 1.2, "Expected HPF attenuation on rumble vs 1kHz tone");
         let b_peak = boosted.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(b_peak > 0.25 && b_peak <= 0.95);
+    }
+
+    #[test]
+    fn a_helpline_is_read_out_digit_by_digit() {
+        let written = "Please call 14416 now, that's Tele-MANAS. If you might hurt yourself, call 112.";
+        let spoken = super::format_for_speech(written);
+        assert_eq!(spoken, "Please call 1 4 4 1 6 now, that's Telly Maanas. If you might hurt yourself, call 1 1 2.");
+        assert_eq!(super::caption(&spoken), written);
+        assert_eq!(super::format_for_speech("It costs 112 rupees."), "It costs 112 rupees.");
     }
 
     #[test]
@@ -1657,8 +1810,121 @@ mod tests {
         (0..1280).map(|i| amp * (2.0 * std::f32::consts::PI * hz * i as f32 / 16000.0).sin()).collect()
     }
 
+    /// The listen after a wake word, over these chunks: what it recorded, what each tap (before chunk n) did, how often
+    /// the tune played, and whether it was cancelled. `words` is what the n-th look at the recording finds.
+    fn after_wake(
+        chunks: Vec<(Vec<f32>, usize)>,
+        taps: Vec<usize>,
+        before: f32,
+        words: fn(usize) -> &'static str,
+    ) -> (Option<super::Recording>, Vec<super::Tap>, usize, bool) {
+        let mut agc = SoftMicAgc::new();
+        agc.baseline_raw_rms = 0.0006;
+        let tunes = std::cell::Cell::new(0);
+        let tune = |on: bool| tunes.set(tunes.get() + on as usize);
+        let wake = super::AfterWake { word: 0.05, before, pre: Vec::new(), around: Default::default(), over: true, tune: &tune };
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let early = EarlyEnd {
+            transcribe: std::sync::Arc::new(move |_| Some(words(looks.fetch_add(1, Ordering::SeqCst)).to_string())),
+            is_complete: Some(|_, _| false),
+            is_switch: |_, _| false,
+            only_wake: |t| t.is_empty(),
+            nothing: |t| t == "So",
+            quick: |_| None,
+            holds_request: |_| false,
+        };
+        // a tap comes between two chunks; the queue is empty then, so it is where it is meant to be
+        let (tx, rx) = mpsc::sync_channel(0);
+        let feeder = std::thread::spawn(move || {
+            let mut did = Vec::new();
+            let all = chunks.into_iter().flat_map(|(c, n)| std::iter::repeat(c).take(n));
+            for (i, c) in all.enumerate() {
+                if taps.contains(&i) {
+                    std::thread::sleep(Duration::from_millis(30));
+                    did.push(super::tap_while_recording());
+                }
+                std::thread::sleep(Duration::from_micros(800));
+                if tx.send(c).is_err() {
+                    break;
+                }
+            }
+            did
+        });
+        let rec = super::record_after_wake_over(&rx, &mut agc, &wake, Some(&early), &PcSound::start());
+        drop(rx);
+        (rec, feeder.join().unwrap(), tunes.get(), super::take_record_cancelled())
+    }
+
+    /// A click, a breath or "So ..." after "Hey Mimir" ended the listening 2 seconds later, before the request came.
+    #[test]
+    fn a_noise_after_the_wake_word_does_not_end_the_listening() {
+        let _turn = super::ONE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        let (voice, quiet) = (tone(0.035, 900.0), tone(0.0004, 450.0));
+        let part = |v: &Vec<f32>, n: usize| (v.clone(), n);
+        // a click 1 s in, the request 3.4 s in
+        let (rec, ..) = after_wake(vec![part(&quiet, 12), part(&voice, 1), part(&quiet, 30), part(&voice, 12), part(&quiet, 40)], vec![], 0.0006, |_| "Turn on the light.");
+        let rec = rec.expect("the request after the click");
+        assert_eq!(rec.transcript.as_deref(), Some("Turn on the light."));
+        assert!(rec.samples.len() < 45 * 1280, "without the click");
+        // only the click: over after the usual 4 s
+        let (rec, ..) = after_wake(vec![part(&quiet, 12), part(&voice, 1), part(&quiet, 400)], vec![], 0.0006, |_| "Turn on the light.");
+        assert!(rec.is_none());
+        // "So ...", 3 s of thinking, then the request
+        let so_then = |n| if n == 0 { "So" } else { "Turn on the light." };
+        let (rec, _, tunes, _) = after_wake(vec![part(&quiet, 12), part(&voice, 5), part(&quiet, 38), part(&voice, 12), part(&quiet, 40)], vec![], 0.0006, so_then);
+        assert_eq!((rec.expect("the request after the pause").transcript.as_deref(), tunes), (Some("Turn on the light."), 1));
+        // he may still tap Page Up while thinking
+        let (rec, did, tunes, _) = after_wake(vec![part(&quiet, 12), part(&voice, 5), part(&quiet, 60), part(&voice, 12), part(&quiet, 40)], vec![50], 0.0006, so_then);
+        assert_eq!((rec.is_some(), did, tunes), (true, vec![super::Tap::KeptOpen], 2));
+        // it does not go on for ever: a noise every 2 seconds
+        let mut noisy = vec![part(&quiet, 12)];
+        for _ in 0..30 {
+            noisy.extend([part(&voice, 5), part(&quiet, 24)]);
+        }
+        let (rec, ..) = after_wake(noisy, vec![], 0.0006, |_| "So");
+        let rec = rec.unwrap();
+        assert!(rec.ran_out && rec.samples.len() < 17 * 16000, "{} s", rec.samples.len() / 16000);
+    }
+
+    /// "Hey Mimir", then Page Up at once: he goes on listening, with the tune and the whole wait again. A second tap, or
+    /// one after the request has begun, still throws the recording away.
+    #[test]
+    fn a_tap_after_the_wake_word_keeps_listening() {
+        let _turn = super::ONE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |chunks, taps, before| after_wake(chunks, taps, before, |_| "Turn on the light.");
+        let (voice, quiet) = (tone(0.035, 900.0), tone(0.0004, 450.0));
+        // 3.2 s of nothing, a tap, 3.2 s of nothing (4 s would have been over), then the request
+        let (rec, did, tunes, cancelled) = run(vec![(quiet.clone(), 80), (voice.clone(), 12), (quiet.clone(), 40)], vec![40], 0.0006);
+        assert_eq!((did, tunes, cancelled), (vec![super::Tap::KeptOpen], 2, false));
+        assert!(rec.expect("the request after the tap").samples.len() >= 12 * 1280);
+        // the second tap
+        let (rec, did, _, cancelled) = run(vec![(quiet.clone(), 80)], vec![20, 30], 0.0006);
+        assert_eq!((did, cancelled, rec.is_none()), (vec![super::Tap::KeptOpen, super::Tap::Cancelled], true, true));
+        // after the request has begun
+        let (rec, did, _, cancelled) = run(vec![(quiet.clone(), 14), (voice.clone(), 12), (quiet.clone(), 40)], vec![22], 0.0006);
+        assert_eq!((did, cancelled, rec.is_none()), (vec![super::Tap::Cancelled], true, true));
+        assert_eq!(super::tap_while_recording(), super::Tap::Idle);
+
+        // a long question with breaths in it, 26 s: heard to its end, and cut at 16 s when a film ran before
+        let mut long = vec![(quiet.clone(), 10)];
+        for _ in 0..8 {
+            long.extend([(voice.clone(), 36), (quiet.clone(), 5)]);
+        }
+        long.push((quiet.clone(), 40));
+        let (rec, ..) = run(long.clone(), vec![], 0.0006);
+        let rec = rec.unwrap();
+        assert!(!rec.ran_out && rec.samples.len() > 25 * 16000, "{} s", rec.samples.len() / 16000);
+        let (rec, ..) = run(long, vec![], 0.004);
+        assert!(rec.unwrap().ran_out);
+        // no pause for breath at all: 16 s
+        let (rec, ..) = run(vec![(quiet, 10), (voice, 400)], vec![], 0.0006);
+        let rec = rec.unwrap();
+        assert!(rec.ran_out && rec.samples.len() < 17 * 16000);
+    }
+
     #[test]
     fn test_early_end_stops_a_whole_command_at_a_short_pause() {
+        let _turn = super::ONE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
         let mut agc = SoftMicAgc::new();
         agc.baseline_raw_rms = 0.0006;
         let rx = feed(vec![(tone(0.035, 900.0), 8), (tone(0.001, 450.0), 60)]);
@@ -1667,6 +1933,7 @@ mod tests {
             is_complete: Some(|t, _| t.starts_with("Scroll")),
             is_switch: |_, _| false,
             only_wake: |t| t.is_empty(),
+            nothing: |_| false,
             quick: |_| None,
             holds_request: |_| false,
         };
@@ -1678,6 +1945,7 @@ mod tests {
 
     #[test]
     fn test_words_are_ready_after_the_full_pause_and_stale_ones_are_dropped() {
+        let _turn = super::ONE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
         // not a whole command: the full 2 s pause, and the words written down during it are reused
         let mut agc = SoftMicAgc::new();
         agc.baseline_raw_rms = 0.0006;
@@ -1687,6 +1955,7 @@ mod tests {
             is_complete: Some(|_, _| false),
             is_switch: |_, _| false,
             only_wake: |t| t.is_empty(),
+            nothing: |_| false,
             quick: |_| None,
             holds_request: |_| false,
         };
@@ -1714,6 +1983,7 @@ mod tests {
             is_complete: Some(|t, _| t.ends_with("light.")),
             is_switch: |_, _| false,
             only_wake: |t| t.is_empty(),
+            nothing: |_| false,
             quick: |_| None,
             holds_request: |_| false,
         };
@@ -1725,6 +1995,7 @@ mod tests {
 
     #[test]
     fn test_noise_resilient_2s_endpointing_and_stt_trim() {
+        let _turn = super::ONE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = mpsc::sync_channel(128);
         let mut agc = SoftMicAgc::new();
         agc.baseline_raw_rms = 0.0006;

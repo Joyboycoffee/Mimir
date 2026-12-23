@@ -165,8 +165,8 @@ fn read_meter(levels: &Mutex<Vec<f32>>, stop: &AtomicBool) {
         let Ok(meter) = meter else { return };
         let t0 = Instant::now();
         let mut n = 0u32;
-        // a recording lasts 24 s at most
-        while !stop.load(Ordering::Relaxed) && n < 50 * 40 {
+        // a recording lasts about a minute at most, two when a tap of Page Up begins it anew
+        while !stop.load(Ordering::Relaxed) && n < 50 * 130 {
             let peak = meter.GetPeakValue().unwrap_or(0.0);
             let due = (t0.elapsed().as_millis() / 20) as u32 + 1;
             if let Ok(mut l) = levels.lock() {

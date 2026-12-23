@@ -395,7 +395,7 @@ impl At {
 
 const PLACE_OPEN: &[&str] = &[
     "open up ", "open ", "go to ", "goto ", "go into ", "show me ", "show ", "take me to ", "switch to ",
-    "navigate to ", "jump to ", "browse to ", "head to ", "bring up ",
+    "navigate to ", "jump to ", "browse to ", "browse through ", "browse ", "head to ", "bring up ",
 ];
 const PLACE_CLICK: &[&str] = &["double click on ", "double click ", "click on ", "click ", "tap on "];
 
@@ -430,7 +430,7 @@ fn place_words(rest: &str) -> Vec<&str> {
     let mut words: Vec<&str> = rest.split(' ').filter(|w| !w.is_empty()).collect();
     loop {
         let n = words.len();
-        for tail in [&["here"][..], &["there"], &["for", "me"], &["please"], &["then"]] {
+        for tail in [&["in", "here"][..], &["in", "there"], &["over", "here"], &["here"], &["there"], &["for", "me"], &["please"], &["then"]] {
             if words.len() > tail.len() && words.ends_with(tail) {
                 words.truncate(words.len() - tail.len());
             }
@@ -546,7 +546,7 @@ pub fn current_folder(hwnd: isize) -> Option<String> {
 
 const ITEM_VERBS: &[(&str, bool)] = &[
     ("double click on ", true), ("double click ", true), ("open up ", true), ("open ", true), ("go into ", true),
-    ("go to ", true), ("enter ", true), ("click on ", false), ("click ", false), ("tap on ", false),
+    ("go to ", true), ("enter ", true), ("browse ", true), ("click on ", false), ("click ", false), ("tap on ", false),
 ];
 
 /// "open Projects", "go into the Mimir folder", "open the notes file" with File Explorer in front.
@@ -636,7 +636,13 @@ pub fn open_item(hwnd: isize, ask: &ItemAsk) -> Option<Result<String, String>> {
         .take(5000)
         .filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.file_type().ok()?.is_dir())))
         .collect();
-    let (name, is_dir) = pick_entry(&entries, &ask.name, ask.folder_said, ask.file_said)?;
+    let picked = pick_entry(&entries, &ask.name, ask.folder_said, ask.file_said).cloned().or_else(|| {
+        // "Open Jelly, then. In here." is the Jellyfin folder in this window, unless an app is called that
+        let folders: Vec<String> = entries.iter().filter(|(_, dir)| *dir).map(|(n, _)| n.clone()).collect();
+        let near = closest_folder(&folders, &ask.name).filter(|_| !ask.file_said)?.clone();
+        (ask.folder_said || !crate::pc::knows_app(&ask.name)).then_some((near, true))
+    });
+    let (name, is_dir) = &picked?;
     let path = std::path::Path::new(&folder).join(name).to_string_lossy().into_owned();
     if *is_dir {
         return Some(navigate(hwnd, &path).map(|_| format!("Opened {}", name)));

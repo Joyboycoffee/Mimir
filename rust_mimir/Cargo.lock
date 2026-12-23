@@ -860,6 +860,7 @@ dependencies = [
  "cpal",
  "jpeg-encoder",
  "libloading",
+ "rustfft",
  "serde",
  "serde_json",
  "tract-onnx",

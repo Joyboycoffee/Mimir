@@ -96,6 +96,12 @@
   let lastTick = performance.now();
   let chimed = false;
 
+  // "30 seconds more" opens this page again with the new time; the page before it must not ring at the old one
+  const me = Date.now();
+  const store = "mimir_timer_" + labelText.replace(/[0-9].*/, "");
+  let replaced = false;
+  try { if (p.get("instead")) localStorage.setItem(store, String(me)); } catch {}
+
   const digitsEl = document.getElementById("digits");
   const barEl = document.getElementById("bar");
   const cardEl = document.getElementById("card");
@@ -145,6 +151,12 @@
 
   setInterval(() => {
     const now = performance.now();
+    try { replaced = replaced || Number(localStorage.getItem(store) || 0) > me; } catch {}
+    if (replaced) {
+      document.title = `Replaced - ${labelText}`;
+      cardEl.style.opacity = "0.35";
+      return;
+    }
     if (!paused && remainingMs > 0) {
       remainingMs = Math.max(0, remainingMs - (now - lastTick));
     }

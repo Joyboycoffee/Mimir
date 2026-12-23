@@ -8,12 +8,14 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::media::{Cmd, Kind};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::SystemInformation::{
@@ -24,20 +26,20 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetLastInputInfo, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0,
+    keybd_event, mouse_event, GetLastInputInfo, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0,
     INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    LASTINPUTINFO, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_RETURN, VK_SHIFT, VK_VOLUME_MUTE,
+    LASTINPUTINFO, MAPVK_VK_TO_VSC, MOUSEEVENTF_MOVE, VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_SHIFT, VK_VOLUME_MUTE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetAncestor, GetForegroundWindow,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, SwitchToThisWindow,
     ASFW_ANY, GA_ROOTOWNER, GWL_EXSTYLE, HWND_BROADCAST, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA,
     SC_MONITORPOWER, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WM_SETTINGCHANGE, WM_SYSCOMMAND,
     WS_EX_LAYERED, WS_EX_TOPMOST,
 };
 
@@ -170,6 +172,64 @@ fn tap_vk(vk: u16, count: usize) {
             keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The key for it on the keyboard, for a player that does not answer Windows.
+pub(crate) fn tap_media(cmd: Cmd) {
+    let vk = match cmd {
+        Cmd::Next => VK_MEDIA_NEXT_TRACK,
+        Cmd::Previous => VK_MEDIA_PREV_TRACK,
+        _ => VK_MEDIA_PLAY_PAUSE,
+    };
+    tap_vk(vk, 1);
+}
+
+pub(crate) fn vlc_in_front() -> bool {
+    exe_of(unsafe { GetForegroundWindow() } as isize).eq_ignore_ascii_case("vlc.exe")
+}
+
+/// Next, previous, pause or play, and what came of it: "result" is the sentence for it.
+fn player(act: &str, cmd: Cmd, what: &str) -> Value {
+    let what = what.to_ascii_lowercase();
+    let kind = if ["video", "youtube", "browser", "movie"].iter().any(|w| what.contains(w)) {
+        Some(Kind::Video)
+    } else if ["music", "song", "spotify", "track"].iter().any(|w| what.contains(w)) {
+        Some(Kind::Music)
+    } else {
+        None
+    };
+    let mut out = crate::media::run(cmd, kind);
+    if out.no_player && matches!(cmd, Cmd::Play | Cmd::Toggle) {
+        spawn_spotify_resume(false); // nothing has played yet: music means Spotify
+        out.ok = true;
+        out.said = "Starting Spotify, lad.".into();
+    }
+    json!({"ok": out.ok, "action": act, "result": out.said, "now_playing": out.now})
+}
+
+/// `player` for a request: the words to answer with.
+fn player_reply(cmd: Cmd, kind: Option<Kind>) -> String {
+    let act = match cmd {
+        Cmd::Next => "media_next",
+        Cmd::Previous => "media_prev",
+        Cmd::Pause => "media_pause",
+        Cmd::Play => "media_resume",
+        Cmd::Toggle => "media_play_pause",
+    };
+    let what = kind.map(|k| if k == Kind::Music { "music" } else { "video" });
+    let res = execute_pc_action(act, what, None);
+    res["result"].as_str().unwrap_or("The player isn't answering, lad.").to_string()
+}
+
+/// "Resume Spotify": on its own player when it has one (never a video in the browser), else Spotify is started.
+fn resume_spotify() -> String {
+    match crate::media::spotify_play() {
+        Some(out) => out.said,
+        None => {
+            spawn_spotify_resume(false);
+            "Resuming Spotify.".to_string()
+        }
     }
 }
 
@@ -607,31 +667,6 @@ fn send_keyboard_text(text: &str) {
     }
 }
 
-fn read_spotify_gsmtc_state() -> (String, String) {
-    let script = r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-function AwaitOp($op, $t) { $asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }
-$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
-$mgr = AwaitOp ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-foreach ($s in $mgr.GetSessions()) {
-    if ($s.SourceAppUserModelId -match "Spotify") {
-        $pb = $s.GetPlaybackInfo()
-        $mp = AwaitOp ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
-        Write-Output "$($pb.PlaybackStatus)|$($mp.Artist) - $($mp.Title)"
-        exit 0
-    }
-}
-Write-Output "NONE|"
-"#;
-    if let Ok(out) = run_ps(script) {
-        if let Some((st, tr)) = out.trim().split_once('|') {
-            return (st.to_string(), tr.to_string());
-        }
-    }
-    ("NONE".into(), String::new())
-}
-
 fn ensure_spotify_page_playing(hwnd_val: isize, query: &str, before_status: &str, before_track: &str) {
     // song names come from Spotify and the request: text only, never code
     let (q_esc, b_st, b_tr) = (ps_text(query), ps_text(before_status), ps_text(before_track));
@@ -753,17 +788,25 @@ pub(crate) fn spotify_search(query: &str) -> (Option<isize>, Vec<crate::spotify:
     let words = query.trim().rsplit_once(" by ").map_or(query.trim().to_string(), |(t, a)| format!("{} {}", t, a));
     let before = find_spotify_hwnd();
     let rows_before = before.map(crate::spotify::read).unwrap_or_default();
+    // the rows on the page may be those of an older search, unless it was this very one
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let again = std::mem::replace(&mut *LAST.lock().unwrap(), words.clone()) == words;
     if shell_open(&format!("spotify:search:{}", url_encode(&words).replace('+', "%20")), None).is_err() {
         return (before, Vec::new());
     }
-    let limit = Duration::from_secs(if before.is_some() { 6 } else { 20 });
-    let rows = crate::spotify::wait_for_rows(find_spotify_hwnd, &rows_before, Duration::from_millis(2500), limit);
+    let limit = Duration::from_secs(if before.is_some() { 7 } else { 20 });
+    let same = if again { Duration::from_millis(2500) } else { limit };
+    let rows = crate::spotify::wait_for_rows(find_spotify_hwnd, &rows_before, same, limit);
+    // still the old page, and nothing on it is what he said (22 Dec: a mood played the search before it)
+    let old = !again && !rows.is_empty() && crate::spotify::same_rows(&rows, &rows_before);
+    let rows = if old && !crate::spotify::fits(&rows, query) { Vec::new() } else { rows };
     (find_spotify_hwnd(), rows)
 }
 
 /// Plays the row that fits and writes down what Spotify plays then. False: nothing was pressed.
 pub(crate) fn spotify_play_from_search(query: &str) -> bool {
     let t0 = Instant::now();
+    let (_, track_before) = crate::media::spotify_state();
     let (Some(h), rows) = spotify_search(query) else { return false };
     let row = match crate::spotify::play(h, &rows, query) {
         Ok(r) => r,
@@ -773,12 +816,36 @@ pub(crate) fn spotify_play_from_search(query: &str) -> bool {
         }
     };
     let took = t0.elapsed().as_secs_f32();
-    std::thread::sleep(Duration::from_millis(1500));
-    let (status, track) = read_spotify_gsmtc_state();
+    // it plays, and it is another song than before (a row that already played stays)
+    let plays = |wait: Duration| {
+        let t = Instant::now();
+        loop {
+            let (status, track) = crate::media::spotify_state();
+            let new = row.playing || track != track_before || crate::spotify::is_track(&row, &track);
+            if (status == "Playing" && new) || t.elapsed() >= wait {
+                return (status == "Playing" && new, status, track);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+    let (mut ok, mut status, mut track) = plays(Duration::from_millis(3500));
+    if !ok {
+        // the press went nowhere, or the song is loaded and stands still
+        crate::log(&format!("Spotify: \"{}\" does not play yet ({}: {}), trying again", row.title, status, track));
+        if status != "Playing" && (track != track_before || crate::spotify::is_track(&row, &track)) {
+            let _ = crate::media::spotify_play();
+        } else {
+            let _ = crate::spotify::play(h, &crate::spotify::read(h), query);
+        }
+        (ok, status, track) = plays(Duration::from_millis(3500));
+    }
     crate::log(&format!(
         "Spotify: asked \"{}\" -> {} \"{}\" by {} ({} rows, {:.1}s); now {}: {}",
         query, row.kind, row.title, row.by.join(", "), rows.len(), took, status, track
     ));
+    if !ok {
+        crate::media::say_later(&format!("Spotify didn't start {}, lad. It's open on your screen.", query.trim()));
+    }
     true
 }
 
@@ -791,7 +858,7 @@ fn spawn_spotify_search_and_play(query: String) {
             return;
         }
         // the search page could not be read: Spotify's quick search and its first hit
-        let (before_status, before_track) = read_spotify_gsmtc_state();
+        let (before_status, before_track) = crate::media::spotify_state();
         let roam_app = std::env::var("APPDATA").unwrap_or_default();
         let spot_exe = PathBuf::from(&roam_app).join(r"Spotify\Spotify.exe");
         let launch_target = if spot_exe.exists() {
@@ -831,55 +898,6 @@ fn spawn_spotify_search_and_play(query: String) {
         std::thread::sleep(Duration::from_millis(1200));
         ensure_spotify_page_playing(h, query.trim(), &before_status, &before_track);
     });
-}
-
-/// Play on Spotify's own media session. Unlike the play/pause media key this never pauses music that
-/// is already playing and never hits YouTube in the browser instead.
-/// Returns "ALREADY", "PLAYED", "FAILED" or "NONE" (no Spotify session registered yet).
-fn spotify_gsmtc_play() -> String {
-    let script = r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-function AwaitOp($op, $t) { $asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }
-$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
-$mgr = AwaitOp ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-foreach ($s in $mgr.GetSessions()) {
-    if ($s.SourceAppUserModelId -match "Spotify") {
-        if ("$($s.GetPlaybackInfo().PlaybackStatus)" -eq "Playing") { Write-Output "ALREADY"; exit 0 }
-        $ok = AwaitOp ($s.TryPlayAsync()) ([bool])
-        if ($ok) { Write-Output "PLAYED" } else { Write-Output "FAILED" }
-        exit 0
-    }
-}
-Write-Output "NONE"
-"#;
-    run_ps(script).map(|s| s.trim().to_string()).unwrap_or_else(|_| "NONE".into())
-}
-
-/// Play (or pause) whatever owns Windows' current media session (Spotify, a video in the browser, ...)
-/// through that session. Returns "ALREADY" (it already is), "DONE", "FAILED" or "NONE" (no session).
-fn media_session_command(play: bool) -> String {
-    let (already, call) = if play {
-        (r#"$st -eq "Playing""#, "TryPlayAsync")
-    } else {
-        (r#"$st -ne "Playing""#, "TryPauseAsync")
-    };
-    let script = format!(
-        r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
-function AwaitOp($op, $t) {{ $asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }}
-$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
-$mgr = AwaitOp ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-$s = $mgr.GetCurrentSession()
-if ($null -eq $s) {{ Write-Output "NONE"; exit 0 }}
-$st = "$($s.GetPlaybackInfo().PlaybackStatus)"
-if ({already}) {{ Write-Output "ALREADY"; exit 0 }}
-$ok = AwaitOp ($s.{call}()) ([bool])
-if ($ok) {{ Write-Output "DONE" }} else {{ Write-Output "FAILED" }}
-"#
-    );
-    run_ps(&script).map(|s| s.trim().to_string()).unwrap_or_else(|_| "FAILED".into())
 }
 
 /// "Resume Spotify": start it if needed, then play through its media session. With `focus` (the user
@@ -924,14 +942,38 @@ fn spawn_spotify_resume(focus: bool) {
                 }
             }
         }
-        for attempt in 0..6 {
-            match spotify_gsmtc_play().as_str() {
-                "ALREADY" | "PLAYED" => return,
-                "NONE" if attempt < 5 => std::thread::sleep(Duration::from_millis(900)),
-                _ => break,
+        for _ in 0..6 {
+            match crate::media::spotify_play() {
+                Some(out) if out.ok => return,
+                Some(_) => break,
+                None => std::thread::sleep(Duration::from_millis(900)),
             }
         }
-        tap_vk(VK_MEDIA_PLAY_PAUSE, 1);
+        // freshly started, Spotify has no player for Windows until something plays: its own Play button starts it (23 Dec),
+        // else the play key, which another program may take
+        let plays = |ms: u64| {
+            (0..ms / 250).any(|_| {
+                std::thread::sleep(Duration::from_millis(250));
+                crate::media::spotify_state().0 == "Playing"
+            })
+        };
+        for i in 0..5 {
+            if i > 0 && plays(750) {
+                return;
+            }
+            if find_spotify_hwnd().is_some_and(|h| crate::spotify::play_on(h).is_ok()) {
+                if plays(3000) {
+                    return;
+                }
+                break;
+            }
+        }
+        if crate::media::spotify_state().0 == "NONE" {
+            tap_vk(VK_MEDIA_PLAY_PAUSE, 1);
+        }
+        if !plays(2500) {
+            crate::media::say_later("Spotify is open, lad, but it won't start playing. Press play there once.");
+        }
     });
 }
 
@@ -1020,7 +1062,61 @@ fn collect_steam_games(out: &mut BTreeMap<String, (String, Option<String>)>) {
     }
 }
 
-fn collect_curated_apps() -> BTreeMap<String, (String, Option<String>)> {
+/// A list that takes seconds to make: the games are on a hard disk that sleeps, the Start menu comes from PowerShell
+/// (22 Dec: "open Claude" took 3.5 s). The last one is used at once, and an old one is made anew in the background.
+struct Kept<T>(Mutex<Option<(Instant, Arc<T>)>>, AtomicBool);
+
+impl<T: Send + Sync + 'static> Kept<T> {
+    const fn new() -> Self {
+        Kept(Mutex::new(None), AtomicBool::new(false))
+    }
+
+    fn get(&'static self, make: fn() -> Option<T>, good_for: Duration) -> Option<Arc<T>> {
+        let have = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some((made, list)) = have else {
+            let list = Arc::new(make()?);
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), list.clone()));
+            return Some(list);
+        };
+        if made.elapsed() > good_for && !self.1.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(move || {
+                if let Some(new) = make() {
+                    *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), Arc::new(new)));
+                }
+                self.1.store(false, Ordering::Release);
+            });
+        }
+        Some(list)
+    }
+}
+
+static CURATED_APPS: Kept<BTreeMap<String, (String, Option<String>)>> = Kept::new();
+static START_APPS: Kept<String> = Kept::new();
+const LISTS_ARE_GOOD_FOR: Duration = Duration::from_secs(1800);
+
+/// The apps, games, folders and sites Mimir opens by name.
+fn collect_curated_apps() -> Arc<BTreeMap<String, (String, Option<String>)>> {
+    CURATED_APPS.get(|| Some(look_up_curated_apps()), LISTS_ARE_GOOD_FOR).unwrap_or_default()
+}
+
+/// `Get-StartApps` output ("Name\tAppID" lines).
+fn start_apps_listing() -> Option<Arc<String>> {
+    START_APPS.get(look_up_start_apps, LISTS_ARE_GOOD_FOR)
+}
+
+/// Makes both lists before the first "open ...", and again when something was asked for that is in neither.
+pub fn look_up_apps_soon() {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let fresh = Duration::from_secs(60);
+        CURATED_APPS.get(|| Some(look_up_curated_apps()), fresh);
+        START_APPS.get(look_up_start_apps, fresh);
+    });
+}
+
+fn look_up_curated_apps() -> BTreeMap<String, (String, Option<String>)> {
     let mut map = BTreeMap::new();
     let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let roam_app = std::env::var("APPDATA").unwrap_or_default();
@@ -1131,31 +1227,69 @@ fn collect_curated_apps() -> BTreeMap<String, (String, Option<String>)> {
     map
 }
 
-/// `Get-StartApps` output ("Name\tAppID" lines), cached for 10 minutes: the PowerShell call costs ~1 s.
-fn start_apps_listing() -> Option<String> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
-    let slot = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some((at, txt)) = slot.lock().unwrap().as_ref() {
-        if at.elapsed() < Duration::from_secs(600) {
-            return Some(txt.clone());
-        }
-    }
+fn look_up_start_apps() -> Option<String> {
     let script = r#"
 Get-StartApps | ForEach-Object {
     "$($_.Name)`t$($_.AppID)"
 }
 "#;
-    let out = run_ps(script).ok()?;
-    *slot.lock().unwrap() = Some((Instant::now(), out.clone()));
-    Some(out)
+    run_ps(script).ok().filter(|l| !l.trim().is_empty())
 }
 
 /// Whether `name` is an app, a site or a folder Mimir opens by that name.
 pub fn knows_app(name: &str) -> bool {
+    let name = as_installed(name);
     collect_curated_apps().contains_key(name)
+        || known_site(name).is_some()
         || start_apps_listing().is_some_and(|l| {
-            l.lines().filter_map(|l| l.split('\t').next()).any(|n| n.trim().eq_ignore_ascii_case(name))
+            l.lines().filter_map(|l| l.split('\t').next()).any(|n| same_app(n, name))
         })
+}
+
+/// The name an app has on this PC, for one that is called something else out loud.
+fn as_installed(name: &str) -> &str {
+    match name {
+        "epic game store" | "epic games store" | "epic store" | "epic game" | "epic games" | "epic game launcher" => "epic games launcher",
+        "revo" | "revo uninstall" => "revo uninstaller",
+        n if n.starts_with("rev") && n.ends_with("uninstaller") => "revo uninstaller",
+        "gmail app" | "google mail" | "g mail" | "my gmail" | "my mail" | "my email" | "my emails" | "email" | "emails" => "gmail",
+        other => other,
+    }
+}
+
+/// "RevoUnin" is the Revo Uninstaller: the same name, or the start of it when that is long enough.
+fn same_app(installed: &str, name: &str) -> bool {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let (a, b) = (plain(installed), plain(name));
+    a == b || (a.len() >= 6 && b.len() >= 6 && b.starts_with(&a) && !name.to_lowercase().starts_with(&installed.trim().to_lowercase()))
+}
+
+/// Sites with no app on this PC (he asked to open Gmail, and the chat model said it had).
+fn known_site(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "gmail" => ("Gmail", "https://mail.google.com"),
+        "google maps" | "maps" => ("Google Maps", "https://maps.google.com"),
+        "google drive" => ("Google Drive", "https://drive.google.com"),
+        "google photos" => ("Google Photos", "https://photos.google.com"),
+        "google calendar" => ("Google Calendar", "https://calendar.google.com"),
+        "google translate" => ("Google Translate", "https://translate.google.com"),
+        "google docs" => ("Google Docs", "https://docs.google.com"),
+        "google sheets" => ("Google Sheets", "https://sheets.google.com"),
+        "whatsapp web" | "whatsapp" => ("WhatsApp Web", "https://web.whatsapp.com"),
+        "instagram" | "insta" => ("Instagram", "https://www.instagram.com"),
+        "facebook" => ("Facebook", "https://www.facebook.com"),
+        "twitter" => ("X", "https://x.com"),
+        "linkedin" => ("LinkedIn", "https://www.linkedin.com"),
+        "netflix" => ("Netflix", "https://www.netflix.com"),
+        "prime video" | "amazon prime" => ("Prime Video", "https://www.primevideo.com"),
+        "hotstar" | "jio hotstar" | "disney hotstar" => ("Hotstar", "https://www.hotstar.com"),
+        "amazon" => ("Amazon", "https://www.amazon.in"),
+        "flipkart" => ("Flipkart", "https://www.flipkart.com"),
+        "chatgpt" | "chat gpt" => ("ChatGPT", "https://chatgpt.com"),
+        "gemini" | "google gemini" => ("Gemini", "https://gemini.google.com"),
+        "wikipedia" => ("Wikipedia", "https://www.wikipedia.org"),
+        _ => return None,
+    })
 }
 
 fn find_start_app(query: &str) -> Option<(String, String)> {
@@ -1168,7 +1302,7 @@ fn find_start_app(query: &str) -> Option<(String, String)> {
     for line in out.lines() {
         if let Some((name, appid)) = line.split_once('\t') {
             let nl = name.trim().to_ascii_lowercase();
-            if nl == q {
+            if same_app(name, &q) {
                 return Some((name.trim().to_string(), appid.trim().to_string()));
             }
             if nl.contains(&q) && !nl.contains("uninstall") && !nl.contains("help") && !nl.contains("manual") {
@@ -1598,6 +1732,8 @@ struct WinInfo {
     hwnd: isize,
     title: String,
     exe: String,
+    /// Where the program is: a game is known by it.
+    path: String,
     topmost: bool,
 }
 
@@ -1624,6 +1760,7 @@ fn read_window_info(hwnd: HWND, require_visible: bool) -> Option<WinInfo> {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         let mut exe = String::new();
+        let mut path = String::new();
         if pid != 0 {
             let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if !hp.is_null() {
@@ -1634,6 +1771,7 @@ fn read_window_info(hwnd: HWND, require_visible: bool) -> Option<WinInfo> {
                     if let Some(base) = Path::new(&full).file_name().and_then(|s| s.to_str()) {
                         exe = base.to_string();
                     }
+                    path = full;
                 }
                 windows_sys::Win32::Foundation::CloseHandle(hp);
             }
@@ -1643,6 +1781,7 @@ fn read_window_info(hwnd: HWND, require_visible: bool) -> Option<WinInfo> {
             hwnd: hwnd as isize,
             title,
             exe,
+            path,
             topmost: (ex & WS_EX_TOPMOST) != 0,
         })
     }
@@ -1765,24 +1904,7 @@ fn should_skip_foreground_for_idle(exe: &str, title: &str, is_fullscreen: bool) 
 
 /// True if any Windows GSMTC media session (Spotify, Brave/YouTube, VLC, etc.) is actively playing.
 pub fn is_media_session_playing() -> bool {
-    if cfg!(test) {
-        return false;
-    }
-    let script = r#"
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-function AwaitOp($op, $t) { $asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }
-$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
-$mgr = AwaitOp ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-foreach ($s in $mgr.GetSessions()) {
-    if ("$($s.GetPlaybackInfo().PlaybackStatus)" -eq "Playing") {
-        Write-Output "PLAYING"
-        exit 0
-    }
-}
-Write-Output "IDLE"
-"#;
-    run_ps(script).map(|s| s.trim() == "PLAYING").unwrap_or(false)
+    crate::media::is_playing()
 }
 
 /// Return foreground info if input has been idle within `[min_idle_secs, max_idle_secs]` and no
@@ -1835,6 +1957,7 @@ fn find_target_hwnd(target: &str) -> Option<WinInfo> {
                 hwnd: fg as isize,
                 title: "Active Window".into(),
                 exe: String::new(),
+                path: String::new(),
                 topmost: false,
             });
         }
@@ -1985,10 +2108,7 @@ pub fn get_telemetry_snapshot(mimir_running: bool, mic_name: &str, last_backend:
     })
 }
 
-/// When Mimir last paused the music (see "media_pause").
-static LAST_PAUSE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
-/// The programs Mimir may close (the user's rule: never a game), by the name he says.
+/// The programs closed by their file name, by the name he says. Any other one is asked to close through its windows.
 fn closable(name: &str) -> Option<&'static str> {
     Some(match name {
         "brave" | "browser" | "brave_browser" => "brave.exe",
@@ -2003,34 +2123,292 @@ fn closable(name: &str) -> Option<&'static str> {
     })
 }
 
-/// "Close Spotify.", "quit the browser please": the program, when the whole sentence is that. The chat model answered
-/// "Understood." and closed nothing (22 Dec). `norm` is lower case without punctuation.
+/// "Close Spotify.", "quit the browser please", "you can close Antigravity": the program, when the whole sentence is that.
+/// The chat model answered "Understood." and closed nothing (22 Dec). `norm` is lower case without punctuation.
 fn close_request(norm: &str) -> Option<String> {
     let mut w: Vec<&str> = norm.split_whitespace().collect();
-    while matches!(w.first(), Some(&("please" | "can" | "could" | "would" | "you" | "hey" | "mimir" | "just" | "now" | "okay" | "ok"))) {
+    if matches!(w[..], ["i", "told" | "asked" | "want" | "need", "you", "to", ..]) {
+        w.drain(..4);
+    }
+    while matches!(
+        w.first(),
+        Some(&("please" | "can" | "could" | "would" | "you" | "hey" | "mimir" | "just" | "now" | "okay" | "ok" | "and" | "also" | "then" | "may" | "should"))
+    ) {
         w.remove(0);
     }
-    if !matches!(w.first(), Some(&("close" | "quit" | "exit" | "kill"))) {
-        return None;
-    }
-    w.remove(0);
+    match w[..] {
+        ["close" | "quit" | "exit" | "kill", ..] => w.remove(0),
+        ["shut", "down", _, ..] => {
+            w.remove(0);
+            w.remove(0)
+        }
+        _ => return None,
+    };
     while matches!(w.first(), Some(&("the" | "my" | "down"))) {
         w.remove(0);
     }
     while matches!(
         w.last(),
-        Some(&("please" | "now" | "app" | "application" | "completely" | "fully" | "entirely" | "properly" | "down" | "for" | "me"))
+        Some(&("please" | "now" | "app" | "application" | "completely" | "fully" | "entirely" | "properly" | "down" | "for" | "me" | "bro" | "man" | "lad"))
     ) {
         w.pop();
     }
-    let name = w.join("_");
-    closable(&name).map(|_| w.join(" "))
+    if closable(&w.join("_")).is_some() {
+        return Some(w.join(" "));
+    }
+    // other things one closes, and "shut down the computer"
+    const NOT_APPS: &[&str] = &[
+        "door", "doors", "window", "windows", "tab", "tabs", "eyes", "light", "lights", "it", "this", "that", "everything", "all", "menu",
+        "popup", "curtain", "curtains", "gate", "mouth", "file", "files", "folder", "folders", "pc", "computer", "system", "server",
+        "laptop", "one", "them", "account", "session", "mimir", "mode", "game", "games", "apps", "app",
+    ];
+    if w.is_empty() || w.len() > 4 || w.iter().any(|x| NOT_APPS.contains(x)) && !is_explorer_name(&w.join(" ")) {
+        return None;
+    }
+    let name = w.join(" ");
+    let known = !windows_of(&name).is_empty() || knows_app(&name);
+    known.then_some(name)
+}
+
+fn is_explorer_name(name: &str) -> bool {
+    matches!(name, "explorer" | "file explorer" | "file manager" | "windows explorer" | "the file explorer")
+}
+
+/// The windows of the program called `name`: by its file ("Antigravity.exe") or by what its title ends with ("notes -
+/// Antigravity"), which a browser page about it does not.
+fn windows_of(name: &str) -> Vec<WinInfo> {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let name = match as_installed(name) {
+        "terminal" => "windows terminal",
+        n if CLAUDE_ALIASES.contains(&n) => "claude",
+        n => n,
+    };
+    let asked = plain(name);
+    if asked.len() < 3 || cfg!(test) && !name.starts_with("live ") {
+        return Vec::new();
+    }
+    let (name, asked) = if cfg!(test) { (&name[5..], plain(&name[5..])) } else { (name, asked) };
+    let file = |p: &str| Path::new(p).file_name().and_then(|f| f.to_str()).map(str::to_lowercase).unwrap_or_default();
+    // "vs code" is "Code.exe"; a site ("youtube") is a page in the browser, not the browser
+    let curated = collect_curated_apps();
+    let its_file = curated.get(name).filter(|(_, args)| args.is_none()).map(|(exe, _)| file(exe)).filter(|f| f.ends_with(".exe") && f != "explorer.exe");
+    enumerate_visible_windows()
+        .into_iter()
+        .filter(|w| {
+            let exe = w.exe.to_lowercase();
+            if is_explorer_name(name) {
+                return class_of(w.hwnd) == "CabinetWClass";
+            }
+            if exe.starts_with("mimir") || exe == "explorer.exe" {
+                return false;
+            }
+            let ends_with = w.title.rsplit(" - ").next().map(plain).unwrap_or_default();
+            its_file.as_deref() == Some(exe.as_str()) || plain(exe.trim_end_matches(".exe")) == asked || ends_with == asked
+        })
+        .collect()
+}
+
+/// "Switch to Claude": its window in front, or the app opened when it has none and he can have meant nothing else
+/// (`sure`). What to say, and whether to say it aloud; None when there is no such window or app.
+pub fn switch_to(name: &str, sure: bool) -> Option<(String, bool)> {
+    let low = name.to_lowercase();
+    let name = crate::speech::canonical_app_name(&low).unwrap_or(&low);
+    if let Some(w) = windows_of(name).first() {
+        to_the_front(w);
+        return Some((format!("Switched to {}", display_app_name(name)), false));
+    }
+    if !sure || !knows_app(name) {
+        return None;
+    }
+    let res = execute_pc_action("open_app", Some(name), None);
+    (res["ok"].as_bool() == Some(true)).then(|| (format!("Opening {} on your PC.", display_app_name(res["launched"].as_str().unwrap_or(name))), true))
+}
+
+fn to_the_front(w: &WinInfo) -> bool {
+    let there = force_foreground(w.hwnd);
+    crate::log(&format!("Window \u{201c}{}\u{201d} to the front: {}", w.title.chars().take(60).collect::<String>(), if there { "done" } else { "Windows did not let it" }));
+    there
+}
+
+/// "... in the Claude app": a window of that program in front, before something in it is pressed. Whether one is; None
+/// when it has no window.
+pub fn bring_to_front(name: &str) -> Option<bool> {
+    let low = name.to_lowercase();
+    let windows = windows_of(crate::speech::canonical_app_name(&low).unwrap_or(&low));
+    let first = windows.first()?;
+    if windows.iter().any(|w| is_foreground(w.hwnd as HWND)) {
+        return Some(true);
+    }
+    let there = to_the_front(first);
+    if there {
+        // time to draw itself, and to tell Windows what is on it
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    Some(there)
+}
+
+/// The windows of a program that is open while a test runs, and their titles.
+#[cfg(test)]
+pub fn windows_called(name: &str) -> Vec<(isize, String)> {
+    windows_of(&format!("live {}", name)).into_iter().map(|w| (w.hwnd, w.title)).collect()
+}
+
+fn class_of(hwnd: isize) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// A game by where it is installed, by the engine its window comes from, or by name.
+fn is_game(path: &str, class: &str, title: &str) -> bool {
+    const PLACES: &[&str] = &[
+        "\\steamapps\\common\\", "\\riot games\\", "\\xboxgames\\", "\\gog games\\", "\\gog galaxy\\games\\", "\\ea games\\",
+        "\\origin games\\", "\\rockstar games\\", "\\ubisoft game launcher\\games\\", "\\hoyoplay\\", "\\games\\",
+    ];
+    let (p, t) = (path.to_lowercase(), title.to_lowercase());
+    PLACES.iter().any(|g| p.contains(g))
+        || (p.contains("\\epic games\\") && !p.contains("\\launcher\\"))
+        || ["unrealwindow", "unitywndclass", "valve001", "sdl_app"].contains(&class.to_lowercase().as_str())
+        || GAME_HITS.iter().any(|g| p.contains(g) || t.starts_with(g.trim_end_matches(".exe")))
+}
+
+/// The list Windows keeps of the games it has seen here, wherever they are: one sat in its maker's folder under Program
+/// Files, emulators under Downloads. The file name decides, as some games get a new folder with every update.
+fn windows_lists_as_game(path: &str) -> bool {
+    let file = |p: &str| p.rsplit('\\').next().unwrap_or(p).to_lowercase();
+    !path.is_empty() && games_seen_by_windows().iter().any(|g| file(g) == file(path))
+}
+
+fn games_seen_by_windows() -> Vec<String> {
+    use std::ptr::{null, null_mut};
+    let (list, value) = (to_wide(r"System\GameConfigStore\Children"), to_wide("MatchedExeFullPath"));
+    let mut found = Vec::new();
+    let mut key: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, list.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return found;
+    }
+    for i in 0..2000 {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        if unsafe { RegEnumKeyExW(key, i, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) } != 0 {
+            break;
+        }
+        let mut path = [0u16; 1024];
+        let mut bytes = std::mem::size_of_val(&path) as u32;
+        let got = unsafe { RegGetValueW(key, name.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, null_mut(), path.as_mut_ptr().cast(), &mut bytes) };
+        if got == 0 {
+            found.push(String::from_utf16_lossy(&path[..path.iter().position(|c| *c == 0).unwrap_or(path.len())]));
+        }
+    }
+    unsafe { RegCloseKey(key) };
+    found
+}
+
+/// "Close YouTube": a page in a browser, so its tab is closed, if it is the one in front. None: no site.
+fn close_page(name: &str) -> Option<Value> {
+    let in_browser = |a: &Option<String>| a.as_deref().is_some_and(|a| a.starts_with("http"));
+    let shown = known_site(name).map(|(shown, _)| shown.trim_end_matches(" Web").to_string());
+    if shown.is_none() && !collect_curated_apps().get(name).is_some_and(|(_, args)| in_browser(args)) {
+        return None;
+    }
+    let front = read_window_info(unsafe { GetForegroundWindow() }, false);
+    if !front.is_some_and(|w| shows_page(&w.exe, &w.title, name, shown.as_deref())) {
+        return Some(json!({"ok": false, "not_in_front": true, "error": "Its page is not the tab in front, and only that one can be closed."}));
+    }
+    Some(match crate::keys::combo_from_spec("ctrl+w") {
+        Ok(c) => {
+            crate::keys::press_combo(&c);
+            json!({"ok": true, "closed": name, "tab": true})
+        }
+        Err(e) => json!({"ok": false, "error": e}),
+    })
+}
+
+/// The window is a browser with the page called `name` (or as the site calls itself) in front.
+fn shows_page(exe: &str, title: &str, name: &str, shown: Option<&str>) -> bool {
+    const BROWSERS: &[&str] = &["brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"];
+    let words = |s: &str| {
+        let w: Vec<String> = s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+        format!(" {} ", w.join(" "))
+    };
+    let title = words(title);
+    BROWSERS.contains(&exe.to_lowercase().as_str()) && (title.contains(&words(name)) || shown.is_some_and(|s| title.contains(&words(s))))
+}
+
+/// Asks the windows of a program to close, as with the X in their corner, so it can still offer to save. Never a game:
+/// the user's rule.
+fn close_windows_of(name: &str) -> Value {
+    let game = json!({"ok": false, "game": true, "error": "That is a game, and games are never closed."});
+    if GAME_HITS.iter().any(|g| g.trim_end_matches(".exe") == name.to_lowercase()) || is_listed_game(name) {
+        return game;
+    }
+    if cfg!(test) && !name.starts_with("live ") {
+        return json!({"ok": knows_app(name), "closed": name, "simulated": true});
+    }
+    let wins = windows_of(name);
+    // a program Windows tells nothing about guards itself, as games with an anti-cheat do
+    if wins.iter().any(|w| w.path.is_empty() || is_game(&w.path, &class_of(w.hwnd), &w.title) || windows_lists_as_game(&w.path)) {
+        return game;
+    }
+    if wins.is_empty() {
+        return close_page(name).unwrap_or_else(|| json!({"ok": false, "not_running": true, "error": format!("{} has no window open.", name)}));
+    }
+    for w in &wins {
+        unsafe { PostMessageW(w.hwnd as HWND, WM_CLOSE, 0, 0) };
+    }
+    let open = |w: &WinInfo| unsafe { IsWindow(w.hwnd as HWND) != 0 && IsWindowVisible(w.hwnd as HWND) != 0 };
+    let t0 = Instant::now();
+    while wins.iter().any(open) && t0.elapsed() < Duration::from_millis(2500) {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let asks = wins.iter().any(open);
+    crate::log(&format!("Asked {} window(s) of {} to close{}", wins.len(), name, if asks { ", still open" } else { "" }));
+    json!({"ok": !asks, "closed": name, "asks": asks, "error": if asks { "It is still open; it may be asking something first, such as whether to save." } else { "" }})
+}
+
+/// `name` is a Steam game or one of the games in the list of apps.
+fn is_listed_game(name: &str) -> bool {
+    let name = name.to_lowercase();
+    collect_curated_apps()
+        .get(&name)
+        .is_some_and(|(exe, args)| exe.starts_with("steam://rungameid") || (args.is_none() && is_game(exe, "", "")))
+}
+
+/// Tests do nothing to this PC: what would be done is noted here, and what nothing else holds back is answered.
+#[cfg(test)]
+pub(crate) mod in_tests {
+    use serde_json::{json, Value};
+    use std::cell::RefCell;
+
+    thread_local!(static DONE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+
+    pub fn instead(act: &str, tgt: &str, val: &str) -> Option<Value> {
+        DONE.with(|d| d.borrow_mut().push([act, tgt, val].join(" ").trim().to_string()));
+        const REAL: &[&str] = &[
+            "show_desktop", "minimize_all", "lock_screen", "lock_pc", "lock", "shutdown", "restart", "cancel_shutdown",
+            "abort_shutdown", "bluetooth_on", "bluetooth_enable", "bluetooth_off", "bluetooth_disable", "wifi_on",
+            "wifi_enable", "wifi_off", "wifi_disable", "wifi_connect", "wifi_disconnect", "set_audio_device",
+            "switch_audio_device", "set_window_transparency", "system_transparency", "pin_window", "always_on_top",
+            "focus_window", "minimize_window", "maximize_window", "create_restore_point", "make_restore_point",
+            "restore_point",
+        ];
+        REAL.contains(&act).then(|| json!({"ok": true, "action": act, "simulated": true}))
+    }
+
+    /// What was asked of the PC since the last call.
+    pub fn take() -> Vec<String> {
+        DONE.with(|d| d.take())
+    }
 }
 
 pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>) -> Value {
     let act = action.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     let tgt = target.unwrap_or("").trim();
     let val = value.unwrap_or("").trim();
+    #[cfg(test)]
+    if let Some(done) = in_tests::instead(&act, tgt, val) {
+        return done;
+    }
 
     match act.as_str() {
         "list_apps" => {
@@ -2053,6 +2431,8 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             }
             // a misheard name ("anti-revity", "spotty") opens the app it stands for
             let tgt = crate::speech::canonical_app_name(tgt).unwrap_or(tgt);
+            let norm = tgt.to_ascii_lowercase();
+            let tgt = if as_installed(&norm) == norm { tgt } else { as_installed(&norm) };
             let norm = tgt.to_ascii_lowercase();
             let curated = collect_curated_apps();
 
@@ -2084,6 +2464,13 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                     Err(e) => json!({"ok": false, "error": e}),
                 };
             }
+            let installed = |l: Arc<String>| l.lines().filter_map(|l| l.split('\t').next()).any(|n| same_app(n, &norm));
+            if let Some((name, url)) = known_site(&norm).filter(|_| !start_apps_listing().is_some_and(installed)) {
+                return match open_url_in_brave(url) {
+                    Ok(()) => json!({"ok": true, "action": "open_app", "launched": name, "url": url}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                };
+            }
             if let Some((name, (exe, default_args))) = curated.iter().find(|(k, _)| k.contains(&norm)) {
                 let args_to_pass = app_arg.or(default_args.as_deref());
                 let hint = focus_hint_for(name, exe, args_to_pass);
@@ -2108,17 +2495,16 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                     Err(e) => json!({"ok": false, "error": e}),
                 };
             }
+            // installed since the lists were made? The next try finds it
+            look_up_apps_soon();
             json!({"ok": false, "error": format!("No installed game or app matching '{}' found.", tgt)})
         }
         "close_app" => {
-            // Strictly non-game utility allowlist (User rule: NEVER close games!)
+            // User rule: NEVER close games!
+            let tgt = crate::speech::canonical_app_name(tgt).unwrap_or(tgt);
             let norm = tgt.to_ascii_lowercase().replace(['-', ' '], "_");
-            let img = closable(&norm);
-            let Some(proc_name) = img else {
-                return json!({
-                    "ok": false,
-                    "error": format!("Refused closing '{}': closing games and protected processes is not allowed.", tgt)
-                });
+            let Some(proc_name) = closable(&norm) else {
+                return close_windows_of(&norm.replace('_', " "));
             };
             if cfg!(test) {
                 return json!({"ok": true, "closed": proc_name, "simulated": true});
@@ -2258,51 +2644,11 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             }
             json!({"ok": true, "action": "press_enter"})
         }
-        "media_play_pause" | "play_pause" => {
-            tap_vk(VK_MEDIA_PLAY_PAUSE, 1);
-            json!({"ok": true, "action": "media_play_pause"})
-        }
-        // Play / pause through Windows' media session: unlike the play/pause key these never do the opposite
-        "media_resume" | "media_play" => {
-            if !cfg!(test) {
-                *LAST_PAUSE.lock().unwrap() = None;
-                std::thread::spawn(|| match media_session_command(true).as_str() {
-                    "NONE" => spawn_spotify_resume(false), // nothing has played yet: music means Spotify
-                    "FAILED" => tap_vk(VK_MEDIA_PLAY_PAUSE, 1), // it was not playing, so the toggle plays
-                    _ => {}
-                });
-            }
-            json!({"ok": true, "action": "media_resume"})
-        }
-        "media_pause" => {
-            if !cfg!(test) {
-                std::thread::spawn(|| {
-                    // Held for the whole pause, so two pauses never overlap; a second one right after
-                    // ("pause, then pause the music") would press play/pause and start the music again
-                    let mut last = LAST_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
-                    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
-                        return;
-                    }
-                    if media_session_command(false) == "FAILED" {
-                        tap_vk(VK_MEDIA_PLAY_PAUSE, 1); // it was playing, so the toggle pauses
-                    }
-                    *last = Some(std::time::Instant::now());
-                });
-            }
-            json!({"ok": true, "action": "media_pause"})
-        }
-        "media_next" | "next_track" => {
-            tap_vk(VK_MEDIA_NEXT_TRACK, 1);
-            json!({"ok": true, "action": "media_next"})
-        }
-        "media_prev" | "previous_track" => {
-            tap_vk(VK_MEDIA_PREV_TRACK, 1);
-            json!({"ok": true, "action": "media_prev"})
-        }
-        "media_stop" => {
-            tap_vk(VK_MEDIA_STOP, 1);
-            json!({"ok": true, "action": "media_stop"})
-        }
+        "media_play_pause" | "play_pause" => player(&act, Cmd::Toggle, tgt),
+        "media_resume" | "media_play" => player(&act, Cmd::Play, tgt),
+        "media_pause" | "media_stop" => player(&act, Cmd::Pause, tgt),
+        "media_next" | "next_track" => player(&act, Cmd::Next, tgt),
+        "media_prev" | "previous_track" => player(&act, Cmd::Previous, tgt),
         "bluetooth_status" => bluetooth_status(),
         "bluetooth_on" | "bluetooth_enable" => toggle_radio("Bluetooth", true),
         "bluetooth_off" | "bluetooth_disable" => toggle_radio("Bluetooth", false),
@@ -2415,6 +2761,17 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             }
             json!({"ok": true, "action": "screen_off"})
         }
+        "screen_on" | "monitor_on" | "display_on" => {
+            if !cfg!(test) {
+                // a nudge of the mouse is what wakes it, as by hand
+                unsafe {
+                    mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, 0);
+                    std::thread::sleep(Duration::from_millis(30));
+                    mouse_event(MOUSEEVENTF_MOVE, -1, 0, 0, 0);
+                }
+            }
+            json!({"ok": true, "action": "screen_on"})
+        }
         "shutdown" => {
             let _ = Command::new("shutdown.exe")
                 .args(["/s", "/t", "30", "/c", "Mimir scheduled PC shutdown in 30 seconds."])
@@ -2516,11 +2873,21 @@ fn tgt_override_clean(ts: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-pub fn open_brave_timer(base_dir: &Path, secs: u64, label: &str) {
+/// A countdown to show in the browser.
+#[derive(Clone, Debug)]
+pub struct TimerPage {
+    pub secs: u64,
+    pub label: String,
+    /// The same timer with more time: the page before it must not ring
+    pub instead: bool,
+}
+
+pub fn open_brave_timer(base_dir: &Path, page: &TimerPage) {
+    let secs = page.secs;
     let html = base_dir.join("timer_ui.html");
     let url = if html.exists() {
         let p_str = html.to_string_lossy().replace('\\', "/");
-        format!("file:///{}?secs={}&label={}", p_str, secs, url_encode(label))
+        format!("file:///{}?secs={}&label={}{}", p_str, secs, url_encode(&page.label), if page.instead { "&instead=1" } else { "" })
     } else {
         format!("https://www.google.com/search?q=timer+{}+seconds", secs)
     };
@@ -2534,6 +2901,15 @@ fn clean_conversational_phrase(norm: &str) -> String {
         cur = crate::brain::strip_wake_prefix(&cur).to_ascii_lowercase();
         let mut clean = cur.trim();
         for prefix in [
+            "um ",
+            "umm ",
+            "uh ",
+            "uhh ",
+            "uhm ",
+            "hmm ",
+            "er ",
+            "ah ",
+            "oh ",
             "can you please ",
             "could you please ",
             "would you please ",
@@ -2590,6 +2966,12 @@ fn clean_conversational_phrase(norm: &str) -> String {
 
 fn normalize_song_query(raw: &str) -> &str {
     let mut q = raw.trim();
+    for tail in [
+        " that i usually listen to", " that i always listen to", " that i listen to", " i usually listen to", " i always listen to",
+        " i listen to", " that i like", " that i love", " which i like",
+    ] {
+        q = q.strip_suffix(tail).unwrap_or(q).trim();
+    }
     for lead in ["the song ", "song ", "the track ", "track ", "some "] {
         if let Some(rest) = q.strip_prefix(lead) {
             let trimmed = rest.trim();
@@ -2736,6 +3118,16 @@ fn extract_browser_intent(norm: &str) -> Option<BrowserIntent> {
         });
     }
 
+    // "search online for a video of ...", "search for Discord on Google"
+    if let Some((what, video)) = web_search_ask(clean) {
+        let (site, url) = if video {
+            ("YouTube", format!("https://www.youtube.com/results?search_query={}", url_encode(&what)))
+        } else {
+            ("Google", format!("https://www.google.com/search?q={}", url_encode(&what)))
+        };
+        return Some(BrowserIntent::OpenUrl { url, reply: format!("Searching {} for {} now.", site, what) });
+    }
+
     // 3. Google Web Search
     if clean.starts_with("search google for ") {
         let q = clean["search google for ".len()..].trim();
@@ -2758,6 +3150,65 @@ fn extract_browser_intent(norm: &str) -> Option<BrowserIntent> {
     }
 
     None
+}
+
+/// What to look up on the web, and whether it is a video: "search for discord on google", "search online video for best
+/// screwdrivers", "look up air purifiers online". The chat model answered these with "done" and searched nothing.
+fn web_search_ask(clean: &str) -> Option<(String, bool)> {
+    let rest = ["search ", "look up ", "look ", "find me ", "find ", "google search "].iter().find_map(|v| clean.strip_prefix(v))?;
+    const WHERE: &[&str] = &["on google", "in google", "on the internet", "on the web", "on the net", "online", "on internet", "on brave", "in brave",
+        "on the browser", "in the browser", "on chrome", "in chrome", "the web", "the internet", "google", "on my browser", "in my browser"];
+    let mut rest = rest.trim();
+    let mut web = clean.starts_with("google search ");
+    for place in WHERE {
+        if let Some(r) = rest.strip_prefix(place).filter(|r| r.starts_with(' ')) {
+            (rest, web) = (r.trim(), true);
+            break;
+        }
+    }
+    for place in WHERE {
+        if let Some(r) = rest.strip_suffix(place).filter(|r| r.ends_with(' ')) {
+            (rest, web) = (r.trim(), true);
+            break;
+        }
+    }
+    if !web {
+        return None;
+    }
+    let mut video = false;
+    for lead in ["for ", "up ", "about "] {
+        rest = rest.strip_prefix(lead).unwrap_or(rest).trim();
+    }
+    for lead in ["a video ", "videos ", "video ", "some videos ", "the video "] {
+        if let Some(r) = rest.strip_prefix(lead) {
+            (rest, video) = (r.trim(), true);
+            break;
+        }
+    }
+    if video {
+        for lead in ["for ", "of ", "on ", "about "] {
+            rest = rest.strip_prefix(lead).unwrap_or(rest).trim();
+        }
+    }
+    let nothing = matches!(rest, "" | "something" | "anything" | "it" | "this" | "that" | "for" | "stuff" | "things" | "some things");
+    (!nothing).then(|| (rest.to_string(), video))
+}
+
+/// "Search for something on Brave", "search something online": no word for what.
+pub fn search_for_what(text: &str) -> bool {
+    let clean = clean_conversational_phrase(&norm_request(text));
+    let clean = clean.as_str();
+    let Some(rest) = ["search ", "look up ", "google "].iter().find_map(|v| clean.strip_prefix(v)) else {
+        return matches!(clean, "search" | "google search" | "search google" | "search online" | "search the web");
+    };
+    let rest = rest.strip_prefix("for ").unwrap_or(rest);
+    let what = [" on ", " in ", " online"].iter().filter_map(|p| rest.find(p)).min().map_or(rest, |i| &rest[..i]);
+    matches!(what.trim(), "something" | "anything" | "some things" | "some stuff") && rest.split_whitespace().count() <= 5
+}
+
+/// "Open...", "launch": and nothing after it.
+pub fn opens_what(text: &str) -> bool {
+    matches!(clean_conversational_phrase(&norm_request(text)).as_str(), "open" | "open up" | "launch" | "open the" | "open the app" | "open an app" | "open app")
 }
 
 fn extract_spotify_song_query(clean: &str) -> Option<String> {
@@ -2863,7 +3314,8 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeCmd> {
         .map(|c| if c.is_ascii_alphanumeric() || c == '%' { c } else { ' ' })
         .collect();
     let words: Vec<&str> = cleaned.split_whitespace().collect();
-    if words.is_empty() {
+    // a long talk with "more" and "sound" in it asks for nothing
+    if words.is_empty() || (words.len() > 16 && !words.contains(&"volume")) {
         return None;
     }
     let padded = format!(" {} ", words.join(" "));
@@ -2954,6 +3406,23 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeCmd> {
         return Some(VolumeCmd::Set(50));
     }
     dir.map(|d| VolumeCmd::Change(d * DEFAULT_VOLUME_STEP))
+}
+
+/// "The volume by five percent", "it is the volume by twenty percent": by how much, but up or down was lost on the way.
+pub fn volume_without_direction(text: &str) -> Option<i32> {
+    if parse_volume_command(text).is_some() {
+        return None;
+    }
+    let low: String = text.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '%' { c } else { ' ' }).collect();
+    let words: Vec<&str> = low.split_whitespace().collect();
+    const ELSEWHERE: &[&str] = &["phone", "tv", "mic", "microphone", "what"];
+    if words.len() > 9 || !words.contains(&"volume") || words[0] == "is" || words.iter().any(|w| ELSEWHERE.contains(w)) {
+        return None;
+    }
+    let by = words.iter().position(|w| *w == "by")?;
+    let at = by + 1 + usize::from(words.get(by + 1) == Some(&"about"));
+    words.get(at)?;
+    read_spoken_number(&words, at).filter(|n| (1..=100).contains(n))
 }
 
 /// Carry out a volume request and say what happened, e.g. "Volume raised from 15 to 20 percent."
@@ -3118,7 +3587,7 @@ fn extract_open_target(clean: &str) -> Option<String> {
             t = r.trim();
         }
     }
-    for tail in [" application", " app", " program", " window"] {
+    for tail in [" again", " application", " app", " program", " window"] {
         if let Some(r) = t.strip_suffix(tail) {
             t = r.trim();
         }
@@ -3140,11 +3609,62 @@ fn extract_open_target(clean: &str) -> Option<String> {
     Some(t.to_string())
 }
 
+/// The whole sentence opens or closes something Mimir knows by that name, or locks this PC.
+pub fn names_an_app(text: &str) -> bool {
+    let norm = norm_request(text);
+    let clean = clean_conversational_phrase(&norm);
+    is_lock_request(&clean) || close_request(&norm).is_some() || extract_open_target(&clean).is_some_and(|t| knows_app(&t))
+}
+
+/// "Lock my PC", also as "lock my basic": nothing else here can be locked by voice.
+fn is_lock_request(clean: &str) -> bool {
+    let w: Vec<&str> = clean.split_whitespace().collect();
+    let what = match w[..] {
+        ["lock", "the" | "my" | "this", ref rest @ ..] | ["lock", ref rest @ ..] => rest.join(" "),
+        _ => return false,
+    };
+    matches!(
+        what.as_str(),
+        "pc" | "computer" | "screen" | "laptop" | "desktop" | "system" | "windows" | "pc screen" | "computer screen" | "basic" | "bc" | "pz" | "vc"
+            | "piece" | "peace" | "pieces" | "p c" | "b c" | "pisi" | "busy" | "bisi"
+    )
+}
+
+/// "Turn on the display", "wake up the screen".
+fn asks_screen_on(clean: &str) -> bool {
+    let w: Vec<&str> = clean.split_whitespace().filter(|w| !matches!(*w, "the" | "my" | "this" | "pc" | "computer" | "back" | "up" | "again")).collect();
+    matches!(
+        w[..],
+        ["turn" | "switch" | "power", "on", "display" | "screen" | "monitor"] | ["turn" | "switch" | "power", "display" | "screen" | "monitor", "on"]
+            | ["display" | "screen" | "monitor", "on"] | ["wake", "display" | "screen" | "monitor"]
+    )
+}
+
+/// "Shriram Janki on Spotify": a song with no "play" in front of it.
+fn song_without_a_verb(clean: &str) -> Option<&str> {
+    let song = clean.strip_suffix(" on spotify").or_else(|| clean.strip_suffix(" from spotify"))?.trim();
+    const NOT_A_SONG: &[&str] = &[
+        "open", "play", "playing", "resume", "pause", "stop", "start", "launch", "close", "quit", "next", "previous", "skip", "search", "find",
+        "look", "add", "like", "put", "save", "show", "tell", "what", "whats", "which", "who", "whos", "how", "why", "when", "where", "is", "are",
+        "do", "does", "did", "i", "im", "we", "he", "she", "it", "its", "you", "volume", "turn", "something", "anything", "music", "song", "songs",
+        "it's", "what's", "shuffle", "repeat", "that", "this", "there", "not", "no", "yes", "or", "and", "but", "so", "oh", "ah", "uh", "um", "well",
+        "okay", "ok", "hey", "yeah", "maybe", "as", "if", "because", "have", "has", "had", "can", "could", "will", "would", "should", "please",
+    ];
+    // "or as you are playing on Spotify" is about what plays, and no name
+    const ABOUT_PLAYING: &[&str] = &["play", "playing", "played", "plays", "resume", "resuming", "pause", "paused", "listening"];
+    let w: Vec<&str> = song.split_whitespace().collect();
+    let name = (1..=7).contains(&w.len()) && !NOT_A_SONG.contains(&w[0]) && !w.iter().any(|x| ABOUT_PLAYING.contains(x));
+    (name && !is_generic_resume_media_query(song)).then_some(song)
+}
+
 /// The song in a request that is only that ("Play Tere Liye on Spotify"), and where to play it: " on Spotify",
 /// " on YouTube" or "" when he did not say.
 pub fn song_request(text: &str) -> Option<(String, &'static str)> {
     let norm = norm_request(text);
     if norm.contains(" phone") || norm.contains(" mobile") || crate::multi::split_commands(text).len() > 1 {
+        return None;
+    }
+    if crate::media::parse(&norm).is_some() {
         return None;
     }
     let clean = clean_conversational_phrase(&norm);
@@ -3180,7 +3700,7 @@ fn plain_song(clean: &str) -> Option<&str> {
 
 /// The request in small letters without punctuation, app names put right.
 fn norm_request(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
+    let lower = without_spelling(crate::said::without_talk_after_a_song(text)).to_ascii_lowercase();
     let spaced: String = lower
         .chars()
         .map(|c| {
@@ -3202,18 +3722,33 @@ fn norm_request(text: &str) -> String {
     crate::speech::fix_misheard_names(&words.join(" "))
 }
 
+/// "Play Challa on Spotify, C-H-A-L-L-A": without the spelling after it.
+fn without_spelling(text: &str) -> &str {
+    let t = text.trim();
+    let Some((before, last)) = t.rsplit_once(char::is_whitespace) else { return t };
+    let letters: Vec<&str> = last.trim_matches(|c: char| !c.is_alphanumeric()).split('-').collect();
+    if letters.len() >= 3 && letters.iter().all(|l| l.chars().count() == 1) { before.trim() } else { t }
+}
+
 pub fn detect_pc_intent(text: &str) -> Option<String> {
     let norm = norm_request(text);
     if norm.is_empty() {
         return None;
     }
     if let Some(app) = close_request(&norm) {
-        let shown = app[..1].to_uppercase() + &app[1..];
+        let shown = display_app_name(&(app[..1].to_uppercase() + &app[1..]));
         let res = execute_pc_action("close_app", Some(&app), None);
-        return Some(if res["ok"].as_bool() == Some(true) {
+        let is = |k: &str| res[k].as_bool() == Some(true);
+        return Some(if is("ok") {
             format!("Closed {}.", shown)
-        } else if res["not_running"].as_bool() == Some(true) {
+        } else if is("not_running") {
             format!("{} isn't running, lad.", shown)
+        } else if is("not_in_front") {
+            format!("{} isn't the tab in front, lad, and that's the only one I can close.", shown)
+        } else if is("game") {
+            format!("I never close games, lad. {} stays open.", shown)
+        } else if is("asks") {
+            format!("I asked {} to close, lad, but it's still open. It may want to know about saving first.", shown)
         } else {
             format!("I couldn't close {}, lad.", shown)
         });
@@ -3233,6 +3768,19 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
 
     let clean_phrase = clean_conversational_phrase(&norm);
 
+    // 0. The player, when the whole sentence is about it: "next one please", "Previa song", "stop the playback"
+    if matches!(norm.as_str(), "music" | "music please" | "some music" | "some music please") {
+        return Some(player_reply(Cmd::Play, Some(Kind::Music)));
+    }
+    if let Some((cmd, kind)) = crate::media::parse(&norm) {
+        // "resume playing on Spotify": there, never a video in the browser
+        return Some(if cmd == Cmd::Play && padded.contains(" spotify ") { resume_spotify() } else { player_reply(cmd, kind) });
+    }
+    if let Some(song) = song_without_a_verb(&clean_phrase) {
+        let _ = execute_pc_action("spotify_play", Some(song), None);
+        return Some(format!("Playing {} on Spotify now.", song));
+    }
+
     // 1. Compound: Spotify Play a Specific Song OR Open Spotify & Resume
     if padded.contains(" spotify ") && (padded.contains(" resume ") || padded.contains(" play ") || padded.contains(" playing ")) {
         if let Some(song) = extract_spotify_song_query(&clean_phrase) {
@@ -3245,8 +3793,7 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
             return Some("Spotify is launching now and resuming playback.".to_string());
         }
         // "resume playing on Spotify": play there without pulling Spotify over the window in front
-        spawn_spotify_resume(false);
-        return Some("Resuming Spotify.".to_string());
+        return Some(resume_spotify());
     }
 
     // "press enter" after typing something
@@ -3382,8 +3929,7 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
         || padded.contains(" play song ")
         || (padded.contains(" resume ") && !padded.contains(" antigravity "))
     {
-        let _ = execute_pc_action("media_resume", None, None);
-        return Some("Resuming playback.".to_string());
+        return Some(player_reply(Cmd::Play, None));
     }
 
     // "pause", "pause music", "stop music", "pause playback", and "stop" on its own
@@ -3397,20 +3943,17 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
         || padded.contains(" stop music ")
         || padded.contains(" pause playback ")
     {
-        let _ = execute_pc_action("media_pause", None, None);
-        return Some("Pausing playback.".to_string());
+        return Some(player_reply(Cmd::Pause, None));
     }
 
     // "next track", "next song", "skip song"
     if padded.contains(" next song ") || padded.contains(" next track ") || padded.contains(" skip song ") || padded.contains(" skip track ") {
-        let _ = execute_pc_action("media_next", None, None);
-        return Some("Skipping to the next track.".to_string());
+        return Some(player_reply(Cmd::Next, None));
     }
 
     // "previous track", "previous song"
     if padded.contains(" previous song ") || padded.contains(" previous track ") || padded.contains(" prev song ") {
-        let _ = execute_pc_action("media_prev", None, None);
-        return Some("Playing previous track.".to_string());
+        return Some(player_reply(Cmd::Previous, None));
     }
 
     // 4. Volume Controls
@@ -3428,9 +3971,13 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
     }
 
     // 5. Lock screen & turn off display (wakes automatically on Windows mouse/keyboard activity)
-    if padded.contains(" lock screen ") || padded.contains(" lock my pc ") || padded.contains(" lock the pc ") {
+    if padded.contains(" lock screen ") || padded.contains(" lock my pc ") || padded.contains(" lock the pc ") || is_lock_request(&clean_phrase) {
         let _ = execute_pc_action("lock_screen", None, None);
         return Some("Locking your PC screen now.".to_string());
+    }
+    if asks_screen_on(&clean_phrase) {
+        let _ = execute_pc_action("screen_on", None, None);
+        return Some("The screen's on, lad.".to_string());
     }
     let asks_screen_off = (padded.contains(" turn off ")
         || padded.contains(" switch off ")
@@ -3778,12 +4325,129 @@ mod safety_tests {
             ("Close Spotify.", "Closed Spotify."),
             ("Close Spotify completely.", "Closed Spotify."),
             ("Can you please quit the browser now?", "Closed Browser."),
+            ("I told you to close Spotify, bro.", "Closed Spotify."),
         ] {
             assert_eq!(detect_pc_intent(said).as_deref(), Some(reply), "{}", said);
         }
-        for other in ["close this window", "close the tab", "close valorant", "close spotify and open brave", "is spotify close to brave", "quit"] {
+        for other in [
+            "close this window", "close the tab", "close spotify and open brave", "is spotify close to brave", "quit", "close the door", "close it",
+            "close all the windows", "shut down the computer", "shut down", "close your eyes", "close the garage thing over there now",
+            "i told you to close it", "i told you spotify was closed",
+        ] {
             assert_eq!(close_request(other), None, "{}", other);
         }
+    }
+
+    #[test]
+    fn any_program_closes_but_no_game() {
+        // "you can close Antigravity", also as it is misheard
+        assert_eq!(detect_pc_intent("You can close Antigravity.").as_deref(), Some("Closed Antigravity."));
+        assert_eq!(detect_pc_intent("Close empty gravity.").as_deref(), Some("Closed Antigravity."));
+        for game in ["Close Valorant.", "Quit Among Us please."] {
+            let said = detect_pc_intent(game).unwrap();
+            assert!(said.starts_with("I never close games, lad."), "{game}: {said}");
+        }
+        for (path, class) in [
+            (r"D:\SteamLibrary\steamapps\common\Some Game\game.exe", ""),
+            (r"E:\Games\Big Thing\big.exe", ""),
+            (r"C:\Riot Games\Riot Client\RiotClientServices.exe", ""),
+            (r"D:\Epic Games\Thing\thing.exe", ""),
+            (r"D:\Things\thing.exe", "UnityWndClass"),
+        ] {
+            assert!(is_game(path, class, ""), "{path}");
+        }
+        for path in [
+            r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
+            r"C:\Users\x\AppData\Local\Programs\Antigravity\Antigravity.exe",
+            r"C:\Windows\System32\notepad.exe",
+        ] {
+            assert!(!is_game(path, "Chrome_WidgetWin_1", "games - Antigravity"), "{path}");
+        }
+        // what Windows itself has seen as a game, also in a new folder
+        for g in games_seen_by_windows() {
+            assert!(windows_lists_as_game(&g), "{g}");
+            assert!(windows_lists_as_game(&format!(r"C:\new folder\{}", g.rsplit('\\').next().unwrap())), "{g}");
+        }
+        for path in [r"C:\Windows\System32\notepad.exe", r"C:\Program Files\VideoLAN\VLC\vlc.exe", ""] {
+            assert!(!windows_lists_as_game(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_site_is_a_tab() {
+        assert!(shows_page("brave.exe", "Some video - YouTube - Brave", "youtube", None));
+        assert!(shows_page("brave.exe", "Home / X - Brave", "twitter", Some("X")));
+        assert!(shows_page("brave.exe", "(2) WhatsApp - Brave", "whatsapp web", Some("WhatsApp")));
+        assert!(!shows_page("brave.exe", "New Tab - Brave", "youtube", None));
+        assert!(!shows_page("notepad.exe", "youtube - Notepad", "youtube", None));
+        assert!(close_page("notepad").is_none() && close_page("youtube").is_some());
+    }
+
+    /// cargo test --release live_close -- --ignored: opens the Character Map minimized, and closes it.
+    #[test]
+    #[ignore]
+    fn live_close_a_window_of_its_own() {
+        assert!(windows_of("live charmap").is_empty(), "one is open already, which is not the test's");
+        assert_eq!(close_windows_of("live charmap")["not_running"], true);
+        Command::new("cmd").args(["/C", "start", "/min", "charmap.exe"]).creation_flags(CREATE_NO_WINDOW).status().unwrap();
+        let t0 = Instant::now();
+        while windows_of("live charmap").is_empty() && t0.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let wins = windows_of("live charmap");
+        println!("{:?}", wins.iter().map(|w| (&w.title, &w.path, class_of(w.hwnd))).collect::<Vec<_>>());
+        assert_eq!(wins.len(), 1);
+        println!("{}", close_windows_of("live charmap"));
+        assert!(windows_of("live charmap").is_empty());
+    }
+
+    /// What was heard, and what is done for it now; before, these went to the chat model, which did nothing.
+    #[test]
+    fn wordings_that_were_lost() {
+        let does = |said: &str| {
+            let _ = in_tests::take();
+            let reply = detect_pc_intent(said);
+            (reply.unwrap_or_default(), in_tests::take())
+        };
+        for (said, act) in [
+            ("Lock my basic", "lock_screen"),
+            ("lock the computer please", "lock_screen"),
+            ("Turn on the display.", "screen_on"),
+            ("wake up the screen", "screen_on"),
+            ("Open Braids.", "open_app brave"),
+            ("open room assistant.", "open_app home assistant"),
+            ("Can you open Gmail?", "open_app gmail"),
+            ("Um, can you please open Gmail?", "open_app gmail"),
+            ("open NTGFT again", "open_app antigravity"),
+            ("Some Artist on Spotify", "spotify_play some artist"),
+            ("Play Starboy on Spotify, S-T-A-R-B-O-Y", "spotify_play starboy"),
+            ("Play Tere Liye by Mr. X. I'll be right back.", "spotify_play tere liye by mr x"),
+            ("You can play some old songs I listen to on Spotify.", "spotify_play old songs"),
+            ("Music.", "media_resume music"),
+        ] {
+            let (reply, done) = does(said);
+            assert_eq!(done, [act], "{said} -> {reply}");
+        }
+        for (said, reply) in [
+            ("Can you search for Discord on Google?", "Searching Google for discord now."),
+            ("Can you search online for a video of cheap screwdrivers?", "Searching YouTube for cheap screwdrivers now."),
+            ("look up air purifiers online", "Searching Google for air purifiers now."),
+            ("Can you play some resume some music on Spotify?", "Resuming Spotify."),
+            ("or resume playing on Spotify?", "Resuming Spotify."),
+        ] {
+            assert_eq!(does(said).0, reply, "{said}");
+        }
+        // talk stays talk
+        for said in ["Oh, there's a blank on Spotify.", "Lock the door.", "Is the screen on?", "I was looking for my keys online.", "What's on Spotify?"] {
+            assert_eq!(does(said), (String::new(), vec![]), "{said}");
+        }
+        // a long story with "more" and "sound" in it left the volume alone; a long request with "volume" in it did not
+        let story = "this word is normally pronounced with more than one sound in it and in this video i turned an old board into a retro console";
+        assert_eq!(parse_volume_command(story), None);
+        assert!(parse_volume_command("that was the wrong call again and if it is possible for you can you increase the volume by ten percent").is_some());
+        assert_eq!(volume_without_direction("the volume by"), None);
+        assert!(same_app("RevoUnin", "revo uninstaller") && same_app("Epic Games Launcher", "epic games launcher"));
+        assert!(!same_app("Spotify", "spot") && !same_app("Photos", "photoshop"));
     }
 }
 

@@ -7,17 +7,22 @@
 mod agent;
 mod antigravity;
 mod audio;
+mod battery;
 mod brain;
 mod calendar;
 mod checkup;
 mod desk;
+mod ear;
+mod feel;
 mod files;
 mod ha;
 mod home;
+mod icons;
 mod keys;
 mod kws;
 mod marks;
 mod mcp;
+mod media;
 mod memory;
 mod multi;
 mod nectar;
@@ -26,10 +31,12 @@ mod ocr;
 mod overlay;
 mod pc;
 mod pcsound;
+mod pointer;
 mod personal;
 #[cfg(test)]
 mod replay_diag;
 mod routines;
+mod said;
 mod screen;
 mod songs;
 mod spotify;
@@ -52,6 +59,7 @@ use pc::{execute_pc_action, get_telemetry_snapshot};
 use timer::TimerManager;
 use vosk::VoskWakeSpotter;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -59,6 +67,7 @@ use std::net::TcpListener;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -144,13 +153,15 @@ fn run_pgdn_action(action: PgDnAction) {
     std::thread::spawn(move || {
         let ha = HaClient::new(url, token);
         let (domain, service, entity, label) = match action {
-            PgDnAction::KeepLight => ("input_button", "press", "input_button.keep_door_light_on", "keep light, door off timer stopped"),
+            PgDnAction::KeepLight => ("input_button", "press", home::KEEP_LIGHT_BUTTON, "keep light, door off timer stopped"),
             PgDnAction::LightOff => ("switch", "turn_off", home::TUBELIGHT_LOCAL_ENTITY, "tube light off"),
             PgDnAction::LightOn => ("switch", "turn_on", home::TUBELIGHT_LOCAL_ENTITY, "tube light on"),
         };
         let reply = if home::fallback_entity_for(entity).is_some() {
             home::call_service_with_fallback(&ha, domain, service, entity, None).1
         } else {
+            // "keep the light" also means not switching it off later, as asked before ("... for 30 seconds")
+            home::drop_waiting_steps(home::TUBELIGHT_LOCAL_ENTITY);
             ha.call_service(domain, service, entity, None)
         };
         let ok = reply["ok"].as_bool() == Some(true);
@@ -223,6 +234,8 @@ struct SharedState {
 pub fn log(msg: &str) {
     if let Some(st) = GLOBAL_STATE.get() {
         log_line(&st.base_dir, msg);
+    } else if cfg!(test) {
+        println!("log: {}", msg);
     }
 }
 
@@ -646,14 +659,31 @@ fn handle_interactive_followup(
     listen_followup(mic_rx, agc, base, priv_on, spotter, groq_key, update_status)
 }
 
-/// Good night shuts the PC down. If Page Up cut its reply short, the user wants to say
+/// Good night shuts the PC down. If Page Up or "Hey Mimir" cut its reply short, the user wants to say
 /// something instead, so it is called off.
 fn goodnight_called_off_by_cut(base: &Path) -> bool {
     let cut = audio::speech_was_cut();
     if cut {
-        log_line(base, "Good night called off: Page Up cut the reply short.");
+        log_line(base, "Good night called off: the reply was cut short.");
     }
     cut
+}
+
+/// A fresh start for the wake word detector, unless Mimir stopped talking only a moment ago: then a "Hey Mimir" that
+/// has already begun stays in it.
+fn listen_afresh(kws: &RefCell<NeuralWakeSpotter>) {
+    if !ear::is_on() && !ear::has_call() {
+        kws.borrow_mut().reset();
+        ear::forget();
+    }
+}
+
+/// The next alert, unless the user has just said "Hey Mimir": then it waits until they are done.
+fn next_alert<T>(rx: &std::sync::mpsc::Receiver<T>, called: bool) -> Option<T> {
+    if called {
+        return None;
+    }
+    rx.try_recv().ok()
 }
 
 /// Record and transcribe one reply without the wake word (the question was already asked).
@@ -666,8 +696,11 @@ fn listen_followup(
     groq_key: &str,
     update_status: &dyn Fn(&str),
 ) -> Option<String> {
-    listen_followup_with(mic_rx, agc, base, priv_on, spotter, groq_key, update_status, None)
+    listen_followup_with(mic_rx, agc, base, priv_on, spotter, groq_key, update_status, None, ANSWER_WAIT)
 }
+
+/// Seconds an answer may take to begin.
+const ANSWER_WAIT: u64 = 7;
 
 /// `listen_followup` whose recording may end at a short pause when the answer is whole (`complete`, such
 /// as a yes or a no). The words are written down during the pause either way, so they are ready at once.
@@ -681,6 +714,7 @@ fn listen_followup_with(
     groq_key: &str,
     update_status: &dyn Fn(&str),
     complete: Option<fn(&str, bool) -> bool>,
+    wait_secs: u64,
 ) -> Option<String> {
     // Page Up stopped Mimir this turn: no follow-up listen; the next tap or wake word starts afresh
     if audio::speech_was_cut() {
@@ -688,7 +722,7 @@ fn listen_followup_with(
     }
     update_status("interactive listening");
     let early = early_end(groq_key, priv_on, complete);
-    if let Some(rec) = audio::record_command_raw_guarded_early(mic_rx, agc, 7, 2, None, 0, early.as_ref()) {
+    if let Some(rec) = audio::record_command_raw_guarded_early(mic_rx, agc, wait_secs, 2, None, 0, early.as_ref()) {
         if rec.is_pc_sound() {
             log_line(base, &format!("Follow-up ignored: it was this PC's own sound (match {:.2})", rec.fits_pc));
             return None;
@@ -759,9 +793,15 @@ fn early_end(groq_key: &str, priv_on: bool, complete: Option<fn(&str, bool) -> b
         is_complete: complete,
         is_switch: early_switch,
         only_wake: crate::speech::is_only_wake,
+        nothing: |_| false,
         holds_request,
         quick: quick_words,
     })
+}
+
+/// "So ...", a cough, or what speech-to-text makes of a noise.
+fn no_request(raw: &str) -> bool {
+    is_non_command_after_wake(&request_in(raw, false), 48000) || is_hint_echo(raw)
 }
 
 /// The words in a short clip, from the speech-to-text on this PC only: this runs after many a "Hey Mimir", so
@@ -970,22 +1010,32 @@ fn answer_followups(
 ) -> Option<String> {
     let mut reply = first_reply.to_string();
     let mut last = None;
-    for round in 0..4 {
+    // "Sure, man. Thanks." ends the talk (23 Dec: the listening went on, and took a word to somebody else for a request)
+    let mut thanked = false;
+    for round in 0..20 {
+        // Somebody who is having a hard time can go on, also after an answer that asked nothing
+        let stays = brain.stays_and_listens(round > 0) && !thanked;
+        if round >= 4 && !stays {
+            break;
+        }
         let confirm = std::mem::take(&mut brain.pending_answer_followup);
         let quiet = std::mem::take(&mut brain.pending_quiet_question);
         // "Which number?": saying nothing is fine, the numbers stay a while longer
         let pick = std::mem::take(&mut brain.pending_number_pick);
-        let open = !confirm && !quiet && round < 3 && reply_asks(&reply) && !brain.has_own_followup();
+        let open = !confirm && !quiet && (stays || (round < 3 && reply_asks(&reply))) && !brain.has_own_followup();
         if !(confirm || quiet || open) {
             break;
         }
         let complete: fn(&str, bool) -> bool = match (pick, confirm || quiet) {
             (true, _) => early_number,
             (_, true) => early_yes_no,
+            // a short pause does not end what is hard to say
+            _ if stays => |_, _| false,
             _ => early_answer,
         };
+        let wait_secs = if stays { 15 } else { ANSWER_WAIT };
         let Some(heard) =
-            listen_followup_with(mic_rx, agc, base, priv_on, spotter, groq_key, update_status, Some(complete))
+            listen_followup_with(mic_rx, agc, base, priv_on, spotter, groq_key, update_status, Some(complete), wait_secs)
         else {
             if (confirm || quiet) && !pick {
                 brain.cancel_press_confirm();
@@ -1004,21 +1054,29 @@ fn answer_followups(
             overlay::hide();
             break;
         }
-        if (open || pick)
-            && !brain.awaiting_answer()
-            && (crate::speech::is_dismissal(&answer) || crate::speech::is_noise_phrase(&answer, true))
-        {
+        let (enough, noise) = (crate::speech::is_dismissal(&answer), crate::speech::is_noise_phrase(&answer, true));
+        if (open || pick) && !brain.awaiting_answer() && (enough || noise) {
             log_line(base, &format!("Follow-up closed: {}", answer.trim()));
             marks::clear();
-            overlay::done("Okay");
+            if stays && enough && !noise {
+                // "No." from somebody who is sad does not get a bare "Okay"
+                let bye = feel::NO_NEED_TO_TALK;
+                feel::say_softly(bye);
+                say_or_show(brain, bye, voice_port, piper_exe, ryan_onnx, update_status);
+                drain_mic(mic_rx, Duration::from_millis(240));
+                last = Some(bye.to_string());
+            } else {
+                overlay::done("Okay");
+            }
             break;
         }
+        thanked = crate::speech::only_thanks(&answer);
         match brain.ask(&answer) {
             Ok(r) => {
                 log_line(base, &format!("Mimir ({}): {}", brain.last_backend, r));
-                if let Some((b_secs, b_lbl)) = brain.pending_brave_timer.take() {
+                if let Some(page) = brain.pending_brave_timer.take() {
                     let base_c = base.to_path_buf();
-                    std::thread::spawn(move || pc::open_brave_timer(&base_c, b_secs, &b_lbl));
+                    std::thread::spawn(move || pc::open_brave_timer(&base_c, &page));
                 }
                 say_or_show(brain, &r, voice_port, piper_exe, ryan_onnx, update_status);
                 drain_mic(mic_rx, Duration::from_millis(240));
@@ -1161,8 +1219,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             return;
         }
     };
-    let mut kws = match NeuralWakeSpotter::load_default(base) {
-        Ok(k) => k,
+    // Shared with `ear`, which listens while Mimir talks
+    let kws = match NeuralWakeSpotter::load_default(base) {
+        Ok(k) => Rc::new(RefCell::new(k)),
         Err(e) => {
             log_line(base, &format!("FATAL Neural KWS init failed: {}", e));
             return;
@@ -1173,7 +1232,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     }
     log_line(
         base,
-        &format!("OpenWakeWord Google Speech-Embedding Spotter loaded (thresh={:.2})", kws.threshold),
+        &format!("OpenWakeWord Google Speech-Embedding Spotter loaded (thresh={:.2})", kws.borrow().threshold),
     );
 
     let ha_url = env
@@ -1209,6 +1268,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     brain.voice_port = voice_port;
     brain::start_other_ai(&env, base.join("gemini_keys.env"));
     brain::look_up_early();
+    pc::look_up_apps_soon();
     let ha_stop = shared.clone();
     brain.ha.start_background_refresh(move || ha_stop.stop.load(Ordering::Relaxed));
     let wake_chime = build_wake_detected_chime();
@@ -1278,8 +1338,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         let mut watch = DoorBatteryWatch::default();
         while !door_stop.stop.load(Ordering::Relaxed) {
             if let Ok(low) = door_ha.get_state("binary_sensor.door_node_battery_low") {
-                let pct = door_ha.get_state("sensor.door_node_battery").unwrap_or_default();
-                if let Some(msg) = watch.evaluate(&low, &pct) {
+                let pct = door_ha.get_state(battery::SENSOR).unwrap_or_default();
+                // its own "nearly empty", or the level he asked to be told at
+                if let Some(msg) = watch.evaluate(&low, &pct).or_else(|| battery::due(&pct)) {
                     let _ = door_tx.try_send(msg);
                 }
             }
@@ -1307,6 +1368,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             base,
             &format!("Mimir listening on WASAPI [{}] on PC for 'Hey Mimir'", mic.device_name),
         );
+        let ear_shared = shared.clone();
+        ear::open(mic.rx.clone(), kws.clone(), move || ear_shared.muted.load(Ordering::Relaxed));
         update_status("listening");
 
         let mut pre_buf: VecDeque<(Vec<f32>, f32)> = VecDeque::with_capacity(55);
@@ -1316,6 +1379,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             // Back at standby: a Page Up stop from the last turn has done its job; later speech
             // (timers, alerts) must be heard again
             audio::take_speech_cut();
+            // "Hey Mimir" while he talked: that comes first, the alerts wait
+            let called = ear::has_call();
             let adv_on = shared.advanced_mode.load(Ordering::Relaxed);
             let priv_on = shared.private_mode.load(Ordering::Relaxed);
             brain.advanced_mode_active = adv_on;
@@ -1335,7 +1400,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 if !was_muted {
                     was_muted = true;
                     pre_buf.clear();
-                    kws.reset();
+                    kws.borrow_mut().reset();
+                    ear::forget();
                     spotter.reset();
                     shared.manual_trigger.store(false, Ordering::SeqCst);
                     update_status("muted");
@@ -1386,7 +1452,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 was_muted = false;
                 while mic.rx.try_recv().is_ok() {}
                 pre_buf.clear();
-                kws.reset();
+                kws.borrow_mut().reset();
                 spotter.reset();
                 update_status(if adv_on {
                     if priv_on { "private + adv" } else { "advanced live" }
@@ -1396,7 +1462,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             // 1. Check expired timers / recurring alarms & push phone notifications
-            let expired_timers = shared.timer_mgr.lock().unwrap().poll_expired();
+            let expired_timers = if called { Vec::new() } else { shared.timer_mgr.lock().unwrap().poll_expired() };
             for timer in expired_timers {
                 log_line(base, &format!("Timer '{}' ({}s) EXPIRED!", timer.label, timer.duration_secs));
                 let (phone_title, words) = timer_alert(&timer);
@@ -1425,12 +1491,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Timer dismissed.");
                         drain_mic(&mic.rx, Duration::from_millis(240));
                     } else if lower.contains("add") || lower.contains("snooze") || lower.contains("more") {
-                        let extra_secs = timer::extract_duration_seconds(&lower).unwrap_or(300);
+                        let extra_secs = home::first_length(&lower).unwrap_or(300);
                         let (_, conf) = shared.timer_mgr.lock().unwrap().add_timer(extra_secs, &timer.label, timer.is_reminder);
                         update_status("speaking");
                         let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &conf);
                         drain_mic(&mic.rx, Duration::from_millis(240));
                     } else if let Ok(brain_reply) = brain.ask(&reply) {
+                        log_line(base, &format!("Mimir ({}): {}", brain.last_backend, brain_reply));
                         update_status("speaking");
                         let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &brain_reply);
                         drain_mic(&mic.rx, Duration::from_millis(240));
@@ -1441,7 +1508,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             // 1b. Check due calendar events & alert PC + phone automatically
-            let due_events = brain.calendar_mgr.lock().unwrap().poll_due_events();
+            let due_events = if called { Vec::new() } else { brain.calendar_mgr.lock().unwrap().poll_due_events() };
             for ev in due_events {
                 log_line(base, &format!("Calendar event DUE: '{}'", ev.title));
                 if ev.notify_phone {
@@ -1464,7 +1531,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             // 1c. Proactive phone battery alerts (< 30% low battery & premature unplug alerts)
-            while let Ok((bat_msg, is_unplug)) = bat_rx.try_recv() {
+            while let Some((bat_msg, is_unplug)) = next_alert(&bat_rx, called) {
                 log_line(base, &format!("Phone battery alert (unplug={}): {}", is_unplug, bat_msg));
                 if !is_unplug {
                     let _ = std::thread::spawn(|| {
@@ -1482,7 +1549,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
 
             // 1d. Door sensor battery low (the phone gets its own push from Home Assistant)
-            while let Ok(door_msg) = door_rx.try_recv() {
+            while let Some(door_msg) = next_alert(&door_rx, called) {
                 log_line(base, &format!("Door sensor battery alert: {}", door_msg));
                 let _ = play_f32_wasapi(&soft_pip, 44100);
                 update_status("speaking");
@@ -1492,8 +1559,18 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 update_status(standby_label());
             }
 
+            // 1d1. What was still under way when the answer was given, and went wrong ("Spotify didn't start that, lad")
+            if let Some(msg) = (!called).then(media::take_later).flatten() {
+                log_line(base, &format!("Said afterwards: {}", msg));
+                update_status("speaking");
+                let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &msg);
+                drain_mic(&mic.rx, Duration::from_millis(240));
+                last_tts_end = Instant::now();
+                update_status(standby_label());
+            }
+
             // 1d2. Another AI tool on this PC has something to say or to ask (mcp.rs)
-            while let Ok(job) = mcp_rx.try_recv() {
+            while let Some(job) = next_alert(&mcp_rx, called) {
                 log_line(base, &format!("Another tool {}: {}", if job.is_question { "asks" } else { "says" }, job.text));
                 let answer = if job.is_question && priv_on {
                     Err("Mimir is in private mode, so his answers stay on this PC.".to_string())
@@ -1531,6 +1608,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             // Mimir can ask if the user is okay or start a natural conversation on his own.
             if !adv_on
                 && !muted_now
+                && !called
                 && !one_shot_while_muted
                 && !shared.manual_trigger.load(Ordering::Relaxed)
                 && idle_watch.ready_to_probe(Instant::now(), brain.last_interaction_at(), last_tts_end)
@@ -1552,11 +1630,18 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         let _ = play_f32_wasapi(&soft_pip, 44100);
                         update_status("speaking");
                         let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &opener);
+                        // only the question about something heavy he was told is said softly
+                        if feel::pace(&opener).is_some() {
+                            feel::asked_about_worry();
+                        }
                         drain_mic(&mic.rx, Duration::from_millis(480));
                         last_tts_reply = opener;
                         last_tts_end = Instant::now();
                         let mut dismissed = false;
-                        for turn_idx in 0..3 {
+                        for turn_idx in 0..20 {
+                            if turn_idx >= 3 && !brain.stays_and_listens(true) {
+                                break;
+                            }
                             let Some(reply) = listen_followup(
                                 &mic.rx,
                                 &mut agc,
@@ -1586,6 +1671,11 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                 break;
                             }
                             if let Ok(ans) = brain.ask(&reply) {
+                                if brain.last_reply_sensitive {
+                                    log_line(base, &format!("Mimir ({}): [Private Nectar Link response spoken locally — redacted]", brain.last_backend));
+                                } else {
+                                    log_line(base, &format!("Mimir ({}): {}", brain.last_backend, ans));
+                                }
                                 update_status("speaking");
                                 let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &ans);
                                 let drain_ms = if brain.last_reply_sensitive { 320 } else { 240 };
@@ -1610,7 +1700,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     run_goodnight(&ssh_alias, base);
                                     break;
                                 }
-                                if turn_idx < 2 && !shared.muted.load(Ordering::Relaxed) && !audio::speech_was_cut() {
+                                if (turn_idx < 2 || brain.stays_and_listens(true)) && !shared.muted.load(Ordering::Relaxed) && !audio::speech_was_cut() {
                                     let _ = play_f32_wasapi(&soft_pip, 44100);
                                     drain_mic(&mic.rx, Duration::from_millis(120));
                                 }
@@ -1621,16 +1711,18 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         idle_watch.record_checkin(Instant::now(), dismissed);
                         pre_buf.clear();
                         spotter.reset();
-                        kws.reset();
+                        listen_afresh(&kws);
                         update_status(standby_label());
                     }
                 }
             }
 
             if adv_on && !one_shot_while_muted {
+                // a "Hey Mimir" while he talked only had to stop him: this mode listens anyway
+                let _ = ear::take_call();
                 pre_buf.clear();
                 spotter.reset();
-                kws.reset();
+                listen_afresh(&kws);
                 update_status(if priv_on { "private + adv" } else { "advanced live" });
                 if audio::take_speech_cut() {
                     // Page Up cut the last reply short: this capture is the listen the tap asked for
@@ -1735,9 +1827,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                             &format!("Mimir [Adv] ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
                                         );
                                     }
-                                    if let Some((b_secs, b_lbl)) = brain.pending_brave_timer.take() {
+                                    if let Some(page) = brain.pending_brave_timer.take() {
                                         let base_c = base.to_path_buf();
-                                        std::thread::spawn(move || pc::open_brave_timer(&base_c, b_secs, &b_lbl));
+                                        std::thread::spawn(move || pc::open_brave_timer(&base_c, &page));
                                     }
                                     let timing = Timing {
                                         rec_end,
@@ -1838,9 +1930,21 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             // Standby Wake-Word Mode ("Hey Mimir" via Google-style Streaming Neural KWS)
             let mut manual = false;
             let mut wake_hit = None;
+            let mut over_him = false;
 
             if shared.manual_trigger.swap(false, Ordering::SeqCst) {
                 manual = true;
+                let _ = ear::take_call();
+            } else if let Some(call) = ear::take_call() {
+                pre_buf = call.heard;
+                over_him = call.over_him;
+                wake_hit = Some(call.hit);
+            } else if ear::is_on() {
+                // He stopped a moment ago: his voice is still in what the detector looks back on
+                if let Some(heard) = ear::standby(Duration::from_millis(250)) {
+                    pre_buf = heard;
+                }
+                continue;
             } else {
                 match mic.rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(raw_chunk) => {
@@ -1851,6 +1955,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         }
                         pre_buf.push_back((boosted_in.clone(), raw_rms));
                         let audible = raw_rms >= audio::audible_level(agc.baseline_raw_rms);
+                        let mut kws = kws.borrow_mut();
                         if let Some(hit) = kws.feed(&boosted_in, audible) {
                             wake_hit = Some(hit);
                         }
@@ -1893,10 +1998,11 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                             hit.tag, max_rms, agc.baseline_raw_rms
                         ),
                     );
-                    kws.reset();
+                    kws.borrow_mut().reset();
                     continue;
                 }
-                if hit.peak_prob < 0.94 {
+                // Over his own voice `ear` has checked it, and what is left of that voice would confuse this look
+                if hit.peak_prob < 0.94 && !over_him {
                     let pre_pcm: Vec<f32> = pre_buf
                         .iter()
                         .rev()
@@ -1916,7 +2022,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     hit.tag, hit.peak_prob, v_txt
                                 ),
                             );
-                            kws.reset();
+                            kws.borrow_mut().reset();
                             continue;
                         }
                     }
@@ -1924,16 +2030,25 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 log_line(
                     base,
                     &format!(
-                        "Wake '{}' detected (p={:.2}, peak={:.2}, {}, rise={:+.0} dB, max_rms={:.5}, baseline={:.5})!",
-                        hit.tag, hit.prob, hit.peak_prob, hit.rule, hit.rise_db, max_rms, agc.baseline_raw_rms
+                        "Wake '{}' detected (p={:.2}, peak={:.2}, {}{}, rise={:+.0} dB, max_rms={:.5}, baseline={:.5})!",
+                        hit.tag,
+                        hit.prob,
+                        hit.peak_prob,
+                        hit.rule,
+                        if over_him { ", over his own voice" } else { "" },
+                        hit.rise_db,
+                        max_rms,
+                        agc.baseline_raw_rms
                     ),
                 );
             } else {
                 log_line(base, "PushToTalk triggered!");
             }
 
-            // This listen also answers a Page Up tap that cut Mimir's speech short
+            // This listen also answers a Page Up tap that cut Mimir's speech short, or one made while the wake word was
+            // being checked
             audio::take_speech_cut();
+            shared.manual_trigger.store(false, Ordering::SeqCst);
             update_status("listening command");
             // The listening tune: at once for Page Up and the tray's "Listen Now"; after "Hey Mimir" once the
             // word is over, and not at all when the command follows in the same breath
@@ -1945,13 +2060,18 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 }
             };
             let t_cap = Instant::now();
-            // The words are written down during the pause; a whole short command ends the recording early
-            let early = early_end(&groq_key, priv_on, Some(early_complete));
+            // The words are written down during the pause; a whole short command ends the recording early, and "So ..."
+            // does not end it
+            let early = early_end(&groq_key, priv_on, Some(early_complete)).map(|e| audio::EarlyEnd { nothing: no_request, ..e });
             let mut wake_sound = None;
             let mut around_wake = Vec::new();
             let rec_opt = match &wake_hit {
                 Some(hit) => {
-                    let after = audio::AfterWake::new(&pre_buf, hit.rule == kws::RULE_ALONE, &tune);
+                    let mut after = audio::AfterWake::new(&pre_buf, hit.rule == kws::RULE_ALONE, &tune);
+                    if over_him {
+                        // what was there before the word was Mimir, and he is quiet now
+                        after.before = agc.baseline_raw_rms;
+                    }
                     wake_sound = Some((after.word, after.before, agc.baseline_raw_rms));
                     let rec = audio::record_after_wake(&mic.rx, &mut agc, &after, early.as_ref());
                     around_wake = after.around.take();
@@ -1968,6 +2088,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             // Nothing after the tune: the request may have been said in the same breath as the wake word
             let look_back = !cancelled && !priv_on && !around_wake.is_empty();
             let rec_opt = rec_opt.or_else(|| look_back.then(|| audio::Recording::around_wake(&around_wake, quick_words, holds_request)).flatten());
+            let mut in_vain = rec_opt.is_none();
 
             if let Some(rec) = rec_opt {
                 let rec_end = Instant::now();
@@ -2058,9 +2179,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                             &format!("Mimir ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
                                         );
                                     }
-                                    if let Some((b_secs, b_lbl)) = brain.pending_brave_timer.take() {
+                                    if let Some(page) = brain.pending_brave_timer.take() {
                                         let base_c = base.to_path_buf();
-                                        std::thread::spawn(move || pc::open_brave_timer(&base_c, b_secs, &b_lbl));
+                                        std::thread::spawn(move || pc::open_brave_timer(&base_c, &page));
                                     }
                                     let timing = Timing {
                                         rec_end,
@@ -2248,6 +2369,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                                         }
                                                     }
                                                 } else if let Ok(brain_reply) = brain.ask(&user_resp) {
+                                                    log_line(base, &format!("Mimir ({}): {}", brain.last_backend, brain_reply));
                                                     update_status("speaking");
                                                     let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &brain_reply);
                                                     drain_mic(&mic.rx, Duration::from_millis(480));
@@ -2271,6 +2393,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                 }
                             }
                         } else {
+                            in_vain = true;
                             log_line(
                                 base,
                                 &format!(
@@ -2294,12 +2417,16 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         drain_mic(&mic.rx, Duration::from_millis(480));
                     }
                 }
-            } else {
-                log_line(base, "Declined as nothing said (2.0s silence after wake).");
+            } else if !cancelled {
+                log_line(base, "Declined as nothing said (4 s of silence).");
             }
 
             pre_buf.clear();
-            kws.reset();
+            listen_afresh(&kws);
+            // While something plays, a song may have called him (23 Dec, 9:03 PM); only Page Up shows that it was the user
+            if let Some(hit) = wake_hit.as_ref().filter(|_| in_vain && (cancelled || !media::may_be_playing())) {
+                kws.borrow_mut().called_in_vain(hit.rule);
+            }
             spotter.reset();
             if shared.advanced_mode.load(Ordering::Relaxed) {
                 update_status(if shared.private_mode.load(Ordering::Relaxed) { "private + adv" } else { "advanced live" });
@@ -2630,10 +2757,18 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_PGUP_TAP => {
             if let Some(st) = GLOBAL_STATE.get() {
-                // A tap while Mimir is recording a command throws the recording away; nothing is sent
-                if audio::cancel_recording_if_active() {
-                    log_line(&st.base_dir, "Page Up tap -> listening cancelled");
-                    return 0;
+                // A tap while Mimir is recording a command throws the recording away; nothing is sent. Right after
+                // "Hey Mimir", before the request, it keeps him listening instead.
+                match audio::tap_while_recording() {
+                    audio::Tap::Idle => {}
+                    audio::Tap::KeptOpen => {
+                        log_line(&st.base_dir, "Page Up tap -> still listening");
+                        return 0;
+                    }
+                    audio::Tap::Cancelled => {
+                        log_line(&st.base_dir, "Page Up tap -> listening cancelled");
+                        return 0;
+                    }
                 }
                 // A tap while Mimir is talking or working out a reply stops him and drops the rest of the
                 // turn; it does not listen. The next tap listens.
@@ -2687,6 +2822,8 @@ fn main() {
     let base_dir = resolve_base_dir();
     routines::init(&base_dir);
     notes::init(&base_dir);
+    battery::init(&base_dir);
+    feel::init(&base_dir);
     let panic_base = base_dir.clone();
     std::panic::set_hook(Box::new(move |info| {
         log_line(&panic_base, &format!("PANIC: {}", info));

@@ -31,12 +31,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_HiDpi",
     "Win32_Graphics_Dwm",
 ] }
-# Same version cpal already builds: UI Automation (press a control by name, list what can be clicked) and Windows'
-# own text recognition (ocr.rs)
+# Same version cpal already builds: UI Automation (press a control by name, list what can be clicked), Windows'
+# own text recognition (ocr.rs) and the players it knows (media.rs)
 windows = { version = "0.54", features = [
     "Foundation_Collections",
     "Globalization",
     "Graphics_Imaging",
+    "Media_Control",
     "Media_Ocr",
     "Storage_Streams",
     "Win32_Foundation",
@@ -51,6 +52,8 @@ windows = { version = "0.54", features = [
 ] }
 # Screenshots for "what's on my screen" (pure Rust, no other dependencies)
 jpeg-encoder = "0.6"
+# Takes Mimir's own voice out of the microphone (ear.rs); tract-onnx builds the same version already
+rustfft = "6.4"
 
 [profile.release]
 opt-level = 3

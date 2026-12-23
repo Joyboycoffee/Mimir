@@ -27,15 +27,18 @@ pub struct Control {
     pub rect: (i32, i32, i32, i32),
 }
 
+/// What came of a click by name.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Pressed { name: String, kind: &'static str },
-    NotFound,
-    Ambiguous(usize),
-    /// Matches one control, but its name says it sends, deletes, pays...: ask first.
-    NeedsConfirm { name: String, kind: &'static str },
-    CannotPress(String),
-    Failed(String),
+pub enum Found {
+    Pressed(Control),
+    /// One, but its name says it sends, deletes, pays...: ask first
+    Risky(Control),
+    Several(Vec<Control>),
+    /// None, among this many controls
+    Nothing(usize),
+    /// It is there and does not take a press this way; the mouse can still click it
+    Stuck(Control),
+    Unreadable(String),
 }
 
 const KINDS: &[(i32, &str)] = &[
@@ -111,48 +114,39 @@ pub fn split_target(spoken: &str) -> (String, Option<&'static str>) {
     (t, None)
 }
 
-/// Which controls answer to `target` (already normalised), best matches only.
-pub fn match_controls<'a>(controls: &'a [Control], target: &str, kind: Option<&str>) -> Vec<&'a Control> {
+/// The controls that answer to `target` (already normalised) in one way: 0 by the same name, 1 by the start or the end
+/// of it, 2 somewhere in it, 3 with one or more of each thing ("click on Download" for "Downloads", 21 Dec).
+pub fn match_level(controls: &[Control], target: &str, kind: Option<&str>, level: usize) -> Vec<Control> {
     if target.is_empty() {
         return Vec::new();
     }
-    // "click on Download" for "Downloads" (21 Dec): the same words, one or more
     let singular = |s: &str| {
         s.split(' ')
             .map(|w| if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") { &w[..w.len() - 1] } else { w })
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let one = singular(target);
-    let tiers: [&dyn Fn(&str) -> bool; 4] = [
-        &|n: &str| n == target,
-        &|n: &str| n.starts_with(&format!("{} ", target)) || n.ends_with(&format!(" {}", target)),
-        &|n: &str| format!(" {} ", n).contains(&format!(" {} ", target)),
-        &|n: &str| format!(" {} ", singular(n)).contains(&format!(" {} ", one)),
-    ];
-    for tier in tiers {
-        let mut hits: Vec<&Control> = controls.iter().filter(|c| tier(&normalize_name(&c.name))).collect();
-        if let Some(k) = kind {
-            let typed: Vec<&Control> = hits.iter().copied().filter(|c| c.kind == k).collect();
-            if !typed.is_empty() {
-                hits = typed;
-            }
+    let whole = format!(" {} ", if level == 3 { singular(target) } else { target.to_string() });
+    let answers = |c: &Control| {
+        let own = normalize_name(&c.name);
+        let own = format!(" {} ", if level == 3 { singular(&own) } else { own });
+        match level {
+            0 => own == whole,
+            1 => own.starts_with(&whole) || own.ends_with(&whole),
+            _ => own.contains(&whole),
         }
-        // the same control is often exposed twice (a button and its text) at one spot
-        hits.dedup_by(|a, b| normalize_name(&a.name) == normalize_name(&b.name) && a.rect == b.rect);
-        // File Explorer shows "Downloads" in the navigation pane and again in Quick access: items with the
-        // same name go to the same place, so the first is pressed (buttons with one name stay a question)
-        if hits.len() > 1 {
-            let first = normalize_name(&hits[0].name);
-            if hits.iter().all(|c| c.kind == "item" && normalize_name(&c.name) == first) {
-                hits.truncate(1);
-            }
-        }
-        if !hits.is_empty() {
-            return hits;
-        }
-    }
-    Vec::new()
+    };
+    let hits: Vec<Control> = controls.iter().filter(|c| answers(c)).cloned().collect();
+    let typed: Vec<Control> = hits.iter().filter(|c| Some(c.kind) == kind).cloned().collect();
+    if typed.is_empty() { hits } else { typed }
+}
+
+/// Where a window is, in real screen pixels.
+pub fn window_rect(hwnd: isize) -> (i32, i32, i32, i32) {
+    let _px = crate::screen::PhysicalPixels::new();
+    let mut r: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd as _, &mut r) };
+    (r.left, r.top, r.right, r.bottom)
 }
 
 /// Runs `f` on a fresh COM thread; gives up after `LOOKUP_LIMIT`.
@@ -168,7 +162,8 @@ fn on_com_thread<T: Send + 'static>(f: impl FnOnce(&IUIAutomation) -> Result<T, 
         };
         let _ = tx.send(res);
     });
-    rx.recv_timeout(LOOKUP_LIMIT).unwrap_or_else(|_| Err("the app took too long to answer".into()))
+    // the way of Mimir's pointer to the place is not the app's fault
+    rx.recv_timeout(LOOKUP_LIMIT + crate::pointer::LONGEST_WAY).unwrap_or_else(|_| Err("the app took too long to answer".into()))
 }
 
 /// The visible, enabled controls of window `hwnd` that can be pressed, with their elements.
@@ -295,6 +290,7 @@ pub fn press_where(hwnd: isize, which: impl FnOnce(&[Control]) -> Option<usize> 
         let all = outline_with(auto, hwnd)?;
         let controls: Vec<Control> = all.iter().map(|(c, _)| c.clone()).collect();
         let i = which(&controls).ok_or("it is not there any more")?;
+        crate::pointer::press_over(hwnd, controls[i].rect);
         press_element(&all[i].1, "button")
     })
 }
@@ -325,45 +321,32 @@ unsafe fn outline_with(auto: &IUIAutomation, hwnd: isize) -> Result<Vec<(Control
     Ok(out)
 }
 
-/// Presses the control called `spoken` ("save", "the File menu") in window `hwnd`.
-/// A risky name ("Send", "Delete") comes back as `NeedsConfirm` unless `confirmed`.
-pub fn press_by_name(hwnd: isize, spoken: &str, confirmed: bool) -> Outcome {
+/// Presses the one control of window `hwnd` that `which` picks from the list, given where the window is.
+pub fn press_picked(hwnd: isize, which: impl FnOnce(&[Control], (i32, i32, i32, i32)) -> Vec<Control> + Send + 'static) -> Found {
     if hwnd == 0 {
-        return Outcome::Failed("no window in front".into());
-    }
-    let (target, kind) = split_target(spoken);
-    if target.is_empty() {
-        return Outcome::NotFound;
+        return Found::Unreadable("no window in front".into());
     }
     let res = on_com_thread(move |auto| unsafe {
         let all = find_all(auto, hwnd)?;
         let controls: Vec<Control> = all.iter().map(|(c, _)| c.clone()).collect();
-        let hits = match_controls(&controls, &target, kind);
-        match hits.len() {
-            0 => return Ok(Outcome::NotFound),
-            1 => {}
-            n => return Ok(Outcome::Ambiguous(n)),
+        let mut hits = which(&controls, window_rect(hwnd));
+        if hits.len() != 1 {
+            return Ok(if hits.is_empty() { Found::Nothing(controls.len()) } else { Found::Several(hits) });
         }
-        let hit = hits[0].clone();
-        if !confirmed && is_risky(&hit.name) {
-            return Ok(Outcome::NeedsConfirm { name: hit.name, kind: hit.kind });
+        let hit = hits.remove(0);
+        if is_risky(&hit.name) {
+            return Ok(Found::Risky(hit));
         }
-        let el = &all.iter().find(|(c, _)| *c == hit).unwrap().1;
-        Ok(match press_element(el, hit.kind) {
-            Ok(()) => Outcome::Pressed { name: hit.name, kind: hit.kind },
-            Err(e) => Outcome::CannotPress(e),
-        })
+        let Some((_, el)) = all.iter().find(|(c, _)| *c == hit) else { return Ok(Found::Stuck(hit)) };
+        crate::pointer::press_over(hwnd, hit.rect);
+        Ok(if press_element(el, hit.kind).is_ok() { Found::Pressed(hit) } else { Found::Stuck(hit) })
     });
-    res.unwrap_or_else(Outcome::Failed)
+    res.unwrap_or_else(Found::Unreadable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn c(name: &str, kind: &'static str, x: i32) -> Control {
-        Control { name: name.into(), kind, rect: (x, 0, x + 20, 20) }
-    }
 
     #[test]
     fn targets_drop_articles_and_kind_words() {
@@ -372,62 +355,19 @@ mod tests {
         assert_eq!(split_target("Inbox"), ("inbox".into(), None));
     }
 
-    #[test]
-    fn matching_prefers_exact_then_kind() {
-        let cs = vec![c("&Save", "button", 0), c("Save as...", "menu", 30), c("File", "menu", 60), c("File", "tab", 90)];
-        let hits = match_controls(&cs, "save", None);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].name, "&Save");
-        assert_eq!(match_controls(&cs, "file", None).len(), 2);
-        assert_eq!(match_controls(&cs, "file", Some("tab"))[0].kind, "tab");
-        assert!(match_controls(&cs, "print", None).is_empty());
-        let dup = vec![c("Inbox", "item", 0), c("Inbox", "item", 0)];
-        assert_eq!(match_controls(&dup, "inbox", None).len(), 1);
-        // "Click on Download." in File Explorer (21 Dec)
-        let ex = vec![c("Downloads", "item", 0), c("Documents", "item", 30), c("Downloads", "item", 200)];
-        let hits = match_controls(&ex, "download", None);
-        assert_eq!((hits.len(), hits[0].rect.0), (1, 0));
-        assert_eq!(match_controls(&ex, "documents", None)[0].name, "Documents");
-        let two = vec![c("Delete", "button", 0), c("Delete", "button", 50)];
-        assert_eq!(match_controls(&two, "delete", None).len(), 2);
-        assert!(match_controls(&cs, "class", None).is_empty());
-    }
-
-    /// Read-only, on this PC: what "click on Download" would press in an open File Explorer window.
-    /// Nothing is pressed. (cargo test --bin mimir uia::tests::live_explorer_names -- --ignored --nocapture)
+    /// Presses the button PRESS in the window PRESS_IN (its handle), with Mimir's pointer on the screen
+    /// (MIMIR_POINTER_LIVE=1). For a window made for the test.
     #[test]
     #[ignore]
-    fn live_explorer_names() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsIconic, IsWindowVisible};
-        let class: Vec<u16> = "CabinetWClass\0".encode_utf16().collect();
-        // the first File Explorer window that is on screen (not minimised)
-        let mut hwnd = 0isize;
-        let mut h = std::ptr::null_mut();
-        loop {
-            h = unsafe { FindWindowExW(std::ptr::null_mut(), h, class.as_ptr(), std::ptr::null()) };
-            if h.is_null() {
-                break;
-            }
-            let (vis, min) = unsafe { (IsWindowVisible(h) != 0, IsIconic(h) != 0) };
-            println!("File Explorer window {:?}: visible {} minimised {}", h, vis, min);
-            if vis && !min && hwnd == 0 {
-                hwnd = h as isize;
-            }
-        }
-        if hwnd == 0 {
-            println!("no File Explorer window on screen");
-            return;
-        }
-        let controls = list_controls(hwnd).unwrap();
-        let near: Vec<String> = controls
-            .iter()
-            .filter(|c| normalize_name(&c.name).contains("download"))
-            .map(|c| format!("{} [{}] at {:?}", c.name, c.kind, c.rect))
-            .collect();
-        println!("{} controls; named like download: {:?}", controls.len(), near);
-        let (target, kind) = split_target("on Download");
-        let hits = match_controls(&controls, &target, kind);
-        println!("\"click on Download\" -> {:?}", hits.iter().map(|c| format!("{} [{}] at {:?}", c.name, c.kind, c.rect)).collect::<Vec<_>>());
+    fn live_press_with_the_pointer() {
+        let hwnd: isize = std::env::var("PRESS_IN").unwrap().parse().unwrap();
+        let name = std::env::var("PRESS").unwrap();
+        let t = std::time::Instant::now();
+        let found = press_picked(hwnd, move |all, _| all.iter().filter(|c| c.name == name).cloned().collect());
+        println!("{:?} after {} ms, pointer {}", found, t.elapsed().as_millis(), crate::pointer::window() != 0);
+        assert!(matches!(found, Found::Pressed(_)));
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        assert_eq!(crate::pointer::window(), 0);
     }
 
     /// A real press through UI Automation, on a window this test makes for itself: nearly invisible
@@ -528,26 +468,26 @@ mod tests {
         };
 
         let names: Vec<String> = list_controls(hwnd).expect("list").into_iter().map(|c| c.name).collect();
-        let r1 = press_by_name(hwnd, "the mimir probe button", false);
+        let press = |name: &str| {
+            let want = crate::icons::Wanted::of(name);
+            press_picked(hwnd, move |all, window| crate::icons::pick(all, &want, window))
+        };
+        let r1 = press("the mimir probe button");
         let probe = wait_for(&PROBE, 1);
-        let r2 = press_by_name(hwnd, "send", false);
+        let r2 = press("send");
         std::thread::sleep(Duration::from_millis(150));
-        let send_before_yes = SEND.load(Ordering::SeqCst);
-        let r3 = press_by_name(hwnd, "send", true);
-        let send = wait_for(&SEND, 1);
-        let r4 = press_by_name(hwnd, "print", false);
+        let send = SEND.load(Ordering::SeqCst);
+        let r3 = press("print");
         unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) };
         let _ = ui.join();
 
-        println!("controls: {:?}\n1 {:?} probe={}\n2 {:?} send={}\n3 {:?} send={}\n4 {:?}", names, r1, probe, r2, send_before_yes, r3, send, r4);
+        println!("controls: {:?}\n1 {:?} probe={}\n2 {:?} send={}\n3 {:?}", names, r1, probe, r2, send, r3);
         assert!(names.iter().any(|n| n == "Mimir Probe") && names.iter().any(|n| n == "Send"), "{:?}", names);
-        assert!(matches!(r1, Outcome::Pressed { .. }), "{:?}", r1);
+        assert!(matches!(r1, Found::Pressed(_)), "{:?}", r1);
         assert_eq!(probe, 1, "the probe button got the press");
-        assert!(matches!(r2, Outcome::NeedsConfirm { .. }), "{:?}", r2);
-        assert_eq!(send_before_yes, 0, "Send is not pressed before a yes");
-        assert!(matches!(r3, Outcome::Pressed { .. }), "{:?}", r3);
-        assert_eq!(send, 1, "Send got the press after the yes");
-        assert!(matches!(r4, Outcome::NotFound), "{:?}", r4);
+        assert!(matches!(r2, Found::Risky(_)), "{:?}", r2);
+        assert_eq!(send, 0, "Send is not pressed before a yes");
+        assert_eq!(r3, Found::Nothing(2));
     }
 
     #[test]

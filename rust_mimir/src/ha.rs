@@ -507,6 +507,10 @@ impl HaClient {
     /// Keep the cached house summary in step with a service call that just went through, so the next
     /// request does not read the state from before it (the background refresh runs every 20 s).
     fn note_service_call(&self, service: &str, entity_id: &str) {
+        // a button of Home Assistant's own has no state that the picture of the house shows
+        if entity_id.starts_with("input_button.") {
+            return;
+        }
         let new_state = match service {
             "turn_on" => "on",
             "turn_off" => "off",

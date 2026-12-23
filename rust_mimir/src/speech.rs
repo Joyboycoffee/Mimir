@@ -126,7 +126,7 @@ pub fn strip_wake_words(text: &str) -> String {
     cur
 }
 
-const ANTI_WORDS: &[&str] = &["anti", "auntie", "aunty", "anty", "ante", "andy"];
+const ANTI_WORDS: &[&str] = &["anti", "auntie", "aunty", "anty", "ante", "andy", "empty", "entity", "antique", "antic"];
 const SPOTIFY_TOKENS: &[&str] = &[
     "spotify", "spotty", "spoty", "spotti", "spotif", "spotifi", "spotfy", "spotifys", "spotifies", "spotiphy",
     "sportify", "spotfiy", "spotifye",
@@ -186,12 +186,29 @@ pub fn fix_misheard_names(norm: &str) -> String {
                 }
             }
         }
-        // "Open brains and type ..." (21 Dec): Brave, right after open / launch / start
-        if matches!(w, "brains" | "brain" | "braves" | "breve" | "grave" | "brev")
-            && out.last().is_some_and(|p| matches!(p.as_str(), "open" | "launch" | "start" | "reopen"))
-        {
+        // "open NTGFT again": the letters it heard in "Antigravity"
+        if matches!(w, "ntgft" | "ntgvt" | "ntgrvt" | "ntgt") {
+            out.push("antigravity".into());
+            i += 1;
+            continue;
+        }
+        let opens = out.last().is_some_and(|p| matches!(p.as_str(), "open" | "launch" | "start" | "reopen"));
+        // "Open brains and type ..." (21 Dec): Brave, right after open / launch / start, or where a search is to happen
+        const BRAVE: &[&str] = &["brains", "brain", "braves", "breve", "grave", "brev", "braids", "braid", "braille", "brayed", "braved"];
+        let search = words.iter().any(|w| matches!(*w, "search" | "google" | "look")) && next.is_none();
+        if BRAVE.contains(&w) && (opens || (search && out.last().is_some_and(|p| matches!(p.as_str(), "on" | "in" | "using")))) {
             out.push("brave".into());
             i += 1;
+            continue;
+        }
+        // "open room assistant": Home Assistant
+        if opens
+            && matches!(w, "room" | "rome" | "whom" | "hom" | "home" | "homes" | "form" | "comb")
+            && matches!(next, Some("assistant" | "assistance" | "assistants" | "assist" | "assistent" | "existent" | "resistant"))
+        {
+            out.push("home".into());
+            out.push("assistant".into());
+            i += 2;
             continue;
         }
         if w == "door" && matches!(next, Some("load" | "nod" | "known")) {
@@ -212,7 +229,8 @@ pub fn fix_misheard_names(norm: &str) -> String {
             i += 4;
             continue;
         }
-        if w == "tubular" && matches!(next, Some("tops" | "top" | "off")) {
+        let bare = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        if bare(w) == "tubular" && next.is_some_and(|n| matches!(bare(n).as_str(), "tops" | "top" | "off")) {
             out.push("tubelight".into());
             out.push("off".into());
             i += 2;
@@ -286,6 +304,59 @@ pub fn fix_command_verbs(text: &str) -> String {
         })
         .collect();
     format!("paste {}", fixed.join(" "))
+}
+
+/// Words that can only be misheard here, put right before anything looks at the request: "Klaud" is Claude, and "Press
+/// the microphone, I can't." was "press the microphone icon" (23 Dec).
+pub fn mend(text: &str) -> String {
+    const CLAUDE: &[&str] = &["klaud", "klaude", "klawd", "claud", "clawd", "klod"];
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    for c in text.chars().chain([' ']) {
+        if c.is_alphanumeric() {
+            word.push(c);
+            continue;
+        }
+        out.push_str(if CLAUDE.contains(&word.to_lowercase().as_str()) { "Claude" } else { &word });
+        word.clear();
+        out.push(c);
+    }
+    out.pop();
+    icon_heard(&out).unwrap_or(out)
+}
+
+/// "Press the microphone, I can't.": the "icon" at the end of what is to be pressed, as speech-to-text wrote it.
+fn icon_heard(text: &str) -> Option<String> {
+    const BEFORE: &[&str] = &["okay", "ok", "now", "and", "then", "so", "please", "just", "yeah", "no", "can", "could", "will", "would", "you", "hey", "mimir", "i", "said"];
+    const PRESS: &[&str] = &["press", "click", "tap", "hit", "push", "touch"];
+    const ICON: &[&[&str]] = &[
+        &["i", "cant"], &["i", "can"], &["eye", "cant"], &["eye", "can"], &["eye", "con"], &["i", "con"], &["ican"], &["icant"], &["icahn"], &["ikon"], &["akon"], &["icont"],
+    ];
+    // what stands before it is a thing already, or the sentence goes on with it
+    const NO_THING: &[&str] = &[
+        "button", "buttons", "icon", "icons", "link", "tab", "menu", "box", "option", "it", "that", "this", "one", "because", "but", "if", "where", "when",
+        "what", "as", "and", "so", "which", "the", "a", "an", "on", "play", "pause", "stop", "enter", "escape", "space", "back", "next",
+    ];
+    const PLACE: &[&str] = &["in", "at", "on", "near", "of", "by", "from", "beside", "next", "inside", "above", "below", "under"];
+    let shown: Vec<&str> = text.split_whitespace().collect();
+    let plain: Vec<String> = shown.iter().map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()).collect();
+    let verb = plain.iter().position(|w| !BEFORE.contains(&w.as_str()))?;
+    if !PRESS.contains(&plain[verb].as_str()) {
+        return None;
+    }
+    let named = |w: &String| !NO_THING.contains(&w.as_str());
+    for at in verb + 2..plain.len() {
+        let Some(len) = ICON.iter().find(|i| plain[at..].iter().zip(**i).filter(|(a, b)| a == *b).count() == i.len()).map(|i| i.len()) else { continue };
+        let goes_on = plain.get(at + len).is_some_and(|w| !PLACE.contains(&w.as_str()));
+        if goes_on || !named(&plain[at - 1]) {
+            continue;
+        }
+        let before = shown[..at].join(" ");
+        let end: String = shown[at + len - 1].chars().rev().take_while(|c| matches!(c, '.' | '!' | '?' | ',')).collect();
+        let rest = shown[at + len..].iter().map(|w| format!(" {}", w)).collect::<String>();
+        return Some(format!("{} icon{}{}", before.trim_end_matches([',', '.', ';', '-', ' ']), end, rest));
+    }
+    None
 }
 
 /// Words that start a command, never a misheard "Mimir" ("Minimize, ...", "Music, ...").
@@ -461,6 +532,17 @@ pub fn heard_light_command(text: &str) -> Option<&'static str> {
     if words.len() > 11 {
         return None;
     }
+    // "Turn off the tube.", "Turn off the tunnel, maybe.": the tube light without its second word
+    const AROUND: &[&str] = &["the", "that", "this", "my", "please", "maybe", "now", "can", "could", "would", "you", "just", "okay", "ok", "hey", "so", "uh", "um"];
+    let bare: Vec<&str> = words.iter().copied().filter(|w| !AROUND.contains(w)).collect();
+    if let ["turn" | "turned" | "switch" | "switched" | "put", a, b] = bare[..] {
+        let is_tube = |w: &str| matches!(w, "tube" | "tubes" | "tunnel" | "tunnels" | "tubing" | "tubular");
+        match (a, b) {
+            ("on", t) | (t, "on") if is_tube(t) => return Some("turn on the tube light"),
+            ("off", t) | (t, "off") if is_tube(t) => return Some("turn off the tube light"),
+            _ => {}
+        }
+    }
     // "lights on" and "lights off" on their own
     if let [first, last] = words[..] {
         if matches!(first, "light" | "lights" | "nights" | "life's") {
@@ -616,6 +698,20 @@ pub fn is_dismissal(text: &str) -> bool {
     CLOSE.contains(&s.as_str())
 }
 
+/// "Sure, man. Thanks.", "Okay, thank you so much, bro.": he is thanked, and nothing more is asked of him.
+pub fn only_thanks(text: &str) -> bool {
+    const SMALL: &[&str] = &[
+        "sure", "man", "okay", "ok", "bro", "brother", "yeah", "yes", "yep", "yup", "alright", "all", "right", "cool", "great", "nice", "good", "perfect", "that",
+        "s", "is", "was", "fine", "it", "a", "lot", "so", "much", "very", "really", "i", "you", "mimir", "mate", "lad", "buddy", "dude", "no", "nah", "for", "now",
+        "bye", "m", "ll", "do", "got", "lovely", "awesome", "aww", "aw", "oh", "well", "then", "too", "the", "and", "again", "everything", "being", "here", "there",
+        "listening", "talk", "help", "kind", "of", "sweet", "me", "love",
+    ];
+    const THANKS: &[&str] = &["thanks", "thank", "appreciate", "appreciated", "cheers", "thankyou"];
+    let s = plain_words(text);
+    let words: Vec<&str> = s.split(' ').collect();
+    words.iter().any(|w| THANKS.contains(w)) && words.iter().all(|w| THANKS.contains(w) || SMALL.contains(w))
+}
+
 /// "PressOverlay.rs." -> "Press Overlay.rs.": speech-to-text sometimes joins a command word to the name
 /// after it.
 pub fn unglue_verbs(text: &str) -> String {
@@ -662,6 +758,38 @@ mod tests {
         assert!(is_dismissal("Nope."));
         assert!(!is_dismissal("Yes, open it."));
         assert!(!is_dismissal("No, open YouTube instead."));
+        for t in ["Sure, man. Thanks.", "Okay, thank you so much, bro.", "Thanks for listening.", "Thank you."] {
+            assert!(only_thanks(t), "{}", t);
+        }
+        for t in ["Thanks, now open Brave.", "Sure, man.", "Thank you, pause the music.", "Show them.", ""] {
+            assert!(!only_thanks(t), "{}", t);
+        }
+    }
+
+    /// 23 Dec: "Press the microphone icon" came out as "Press the microphone, I can't."
+    #[test]
+    fn icon_and_claude_as_they_are_heard() {
+        for (heard, meant) in [
+            ("Press the microphone, I can't.", "Press the microphone icon."),
+            ("Can you click on the settings, I can", "Can you click on the settings icon"),
+            ("Press the voice eye con at the bottom.", "Press the voice icon at the bottom."),
+            ("The app I am in, Klaud.", "The app I am in, Claude."),
+            ("Open klaude's window", "Open Claude's window"),
+        ] {
+            assert_eq!(mend(heard), meant);
+        }
+        for t in [
+            "Click the button, I can't.",
+            "Press play, I can't hear anything.",
+            "Click the link I can see",
+            "I can't press the microphone.",
+            "Why can't I press the microphone? I can",
+            "Press it, I can't.",
+            "Tell Claudia hi,  please.",
+            "",
+        ] {
+            assert_eq!(mend(t), t);
+        }
     }
 
     #[test]

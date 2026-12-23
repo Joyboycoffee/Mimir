@@ -31,6 +31,9 @@ mimir_reminders.json
 mimir_calendar.json
 mimir_profile.json
 mimir_app_notes.json
+mimir_routines.json
+mimir_door_battery.json
+mimir_feelings.json
 ha_devices_cache.txt
 calendars/
 __pycache__/

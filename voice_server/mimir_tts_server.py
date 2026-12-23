@@ -28,18 +28,11 @@ import torch.nn.functional as F
 
 torch.set_num_threads(2)
 
-def _all_hf_models_cached() -> bool:
-    hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
-    required = [
-        "models--hexgrad--Kokoro-82M",
-        "models--lengyue233--content-vec-best",
-        "models--safe-models--RMVPE",
-    ]
-    return all(os.path.isdir(os.path.join(hub, name)) for name in required)
+import hf_models
 
-if _all_hf_models_cached():
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+# with the speech-to-text in this process, its model counts as well: the switch is one for both
+_WITH_STT = os.environ.get("MIMIR_STT_PORT", "0") not in ("", "0")
+hf_models.offline_if_complete({**hf_models.VOICE, **(hf_models.HEARING if _WITH_STT else {})})
 
 from huggingface_hub import hf_hub_download
 from kokoro import KPipeline
@@ -369,7 +362,9 @@ class TtsHandler(BaseHTTPRequestHandler):
             try:
                 data = json.loads(raw.decode("utf-8"))
                 text = data.get("text", "")
-                pcm = ENGINE.synthesize(text) if ENGINE else b""
+                # a calmer pace for an answer that comforts; without it the usual one
+                pace = {"speed": min(1.2, max(0.7, float(data["speed"])))} if data.get("speed") else {}
+                pcm = ENGINE.synthesize(text, **pace) if ENGINE else b""
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("X-Sample-Rate", str(ENGINE.tgt_sr if ENGINE else 32000))
@@ -428,6 +423,7 @@ def main():
         # so Whisper loads only now, holding the voice's lock: nothing of the voice is built or run meanwhile
         # (21 Dec: loading both at once left Kokoro partly in float16 and the voice failed to start)
         def load_stt():
+            stt[0].ENGINE.fetch()
             with ENGINE.lock:
                 stt[0].ENGINE.load()
 

@@ -25,11 +25,8 @@ pub type Line = Vec<Word>;
 pub fn read_window(hwnd: isize) -> Result<Vec<Line>, String> {
     let _px = crate::screen::PhysicalPixels::new();
     let mon = crate::screen::front_monitor_rect()?;
-    let mut r: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
-    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd as _, &mut r) } == 0 {
-        return Err("the window is gone".into());
-    }
-    read((r.left.max(mon.0), r.top.max(mon.1), r.right.min(mon.2), r.bottom.min(mon.3)))
+    let r = crate::uia::window_rect(hwnd);
+    read((r.0.max(mon.0), r.1.max(mon.1), r.2.min(mon.2), r.3.min(mon.3)))
 }
 
 /// What can be clicked in window `hwnd`: what the program tells Windows, and when that is next to nothing, the words
@@ -57,7 +54,10 @@ fn read_now(area: Rect) -> Result<Vec<Line>, String> {
     if w < 20 || h < 20 {
         return Err("the window is too small to read".into());
     }
-    let bgra = crate::screen::grab_plain(area.0, area.1, w, h)?;
+    let bgra = {
+        let _not_mine = crate::overlay::OutOfCapture::new();
+        crate::screen::grab_plain(area.0, area.1, w, h)?
+    };
     let lines = recognize(&bgra, w, h).map_err(|e| format!("Windows could not read the screen: {}", e.message()))?;
     let shift = |r: Rect| (r.0 + area.0, r.1 + area.1, r.2 + area.0, r.3 + area.1);
     Ok(lines.into_iter().map(|l| l.into_iter().map(|w| Word { rect: shift(w.rect), ..w }).collect()).collect())
@@ -185,6 +185,25 @@ mod tests {
             assert!(find(&lines, t).is_empty(), "{}", t);
         }
         assert_eq!(as_controls(&[line("Library", 5), line("This is a long sentence with many words in it", 30), line("x", 60)]).len(), 1);
+    }
+
+    /// The pill shows the words he said, so "click the arrow buttons" found them there and clicked the pill (22 Dec).
+    /// Shows the pill for a second, over the window in front.
+    #[test]
+    #[ignore]
+    fn live_own_pill_is_not_read() {
+        crate::overlay::start();
+        std::thread::sleep(Duration::from_millis(600));
+        crate::overlay::status("thinking");
+        crate::overlay::heard("Click the zebra buttons.");
+        std::thread::sleep(Duration::from_millis(500));
+        let hwnd = crate::screen::foreground().0;
+        let t = std::time::Instant::now();
+        let hits = find(&read_window(hwnd).unwrap(), "zebra buttons");
+        println!("{} ms: {:?}", t.elapsed().as_millis(), hits);
+        crate::overlay::hide();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(hits.is_empty());
     }
 
     /// Reads the monitor in front: MIMIR_OCR_FIND names what to look for. Prints what it costs.

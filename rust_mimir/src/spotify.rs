@@ -134,12 +134,17 @@ fn pick(rows: &[Row], asked: &str) -> Option<usize> {
             return Some(i);
         }
     }
+    // a mood, or a kind of music: "sad songs", "punjabi songs", "gym music", "90s hits"
+    let mood = song && !asked.contains(" by ") && [" songs", " music", " hits", " vibes", " mix", " beats"].iter().any(|w| asked.ends_with(w));
     // an artist by name: "arijit singh", "arijit singh songs"
     let name = asked.trim_end_matches(" songs").trim_end_matches(" music");
     let exact = rows.iter().position(|r| kinds.contains(&r.kind.as_str()) && like_title(asked, &r.title) >= 0.98);
     let artist = rows.iter().position(|r| r.kind == "Artist" && like(name, &r.title) >= 0.85);
     if let Some(a) = artist.filter(|a| song && exact.map_or(true, |e| *a < e)) {
         return Some(a);
+    }
+    if let Some(p) = rows.iter().position(|r| r.kind == "Playlist").filter(|_| mood) {
+        return best(&|r| like(asked, &r.title), &["Playlist"]).or(Some(p));
     }
     // the title alone, or with the artist but without "by"
     let title = asked.rsplit_once(" by ").map_or(asked, |(t, _)| t);
@@ -152,6 +157,24 @@ fn pick(rows: &[Row], asked: &str) -> Option<usize> {
 
 fn first(rows: &[Row]) -> Option<usize> {
     (!rows.is_empty()).then_some(0)
+}
+
+/// A row is what he said, by its title or its artist.
+pub fn fits(rows: &[Row], asked: &str) -> bool {
+    let title = asked.rsplit_once(" by ").map_or(asked, |(t, _)| t);
+    pick(rows, asked).is_some_and(|i| {
+        let r = &rows[i];
+        like_title(title, &r.title) >= 0.75 || (r.kind == "Artist" && like(asked, &r.title) >= SAME) || r.by.iter().any(|b| like(asked, b) >= 0.85)
+    })
+}
+
+pub fn same_rows(a: &[Row], b: &[Row]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.title == b.title && a.by == b.by)
+}
+
+/// `track` ("Artist - Title", from Windows) is the song of this row.
+pub fn is_track(row: &Row, track: &str) -> bool {
+    row.kind == "Song" && track.split_once(" - ").is_some_and(|(_, t)| like(plain(&row.title), plain(t)) >= 0.9)
 }
 
 /// The rows of the search page in Spotify's window.
@@ -192,9 +215,53 @@ pub fn play(hwnd: isize, rows: &[Row], asked: &str) -> Result<Row, String> {
     Ok(row)
 }
 
+/// The button called `name` in the bar along the bottom of Spotify's window: beside Previous and Next, as the page above has
+/// a Play button in every row (and a minimised window says nothing about where its bottom is).
+fn bar_button(all: &[Control], name: &str) -> Option<usize> {
+    let middle = |c: &Control| (c.rect.1 + c.rect.3) / 2;
+    let button = |c: &Control, n: &str| c.kind == "button" && c.name == n;
+    let rows: Vec<i32> = all.iter().filter(|c| button(c, "Previous") || button(c, "Next")).map(middle).collect();
+    all.iter().position(|c| button(c, name) && rows.iter().any(|y| (middle(c) - y).abs() <= 12))
+}
+
+/// Presses Play in that bar: the song goes on where it stopped, also in a Spotify that has only just started and has no
+/// player for Windows yet.
+pub fn play_on(hwnd: isize) -> Result<(), String> {
+    crate::uia::press_where(hwnd, |all| bar_button(all, "Play"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_play_button_of_the_bar() {
+        let button = |name: &str, rect| Control { name: name.into(), kind: "button", rect };
+        // rows of the page, one of them below the window, and the bar
+        let mut all = vec![
+            button("Play", (754, 178, 786, 210)),
+            button("Play", (1080, 246, 1112, 278)),
+            button("Previous", (897, 952, 929, 985)),
+            button("Play", (945, 952, 977, 985)),
+            button("Play", (754, 1400, 786, 1432)),
+        ];
+        assert_eq!(bar_button(&all, "Play"), Some(3));
+        all[3].name = "Pause".into();
+        assert_eq!(bar_button(&all, "Play"), None, "it plays already");
+    }
+
+    /// Where the bar's button is in the real window; presses nothing.
+    #[test]
+    #[ignore]
+    fn live_bar_button() {
+        for (hwnd, _) in crate::pc::windows_called("spotify") {
+            let (all, window) = (crate::uia::outline(hwnd).unwrap(), crate::uia::window_rect(hwnd));
+            let at = ["Play", "Pause"].map(|n| bar_button(&all, n).map(|i| all[i].rect));
+            println!("{} controls, window {:?}: Play {:?}, Pause {:?}", all.len(), window, at[0], at[1]);
+            let low = all.iter().filter(|c| c.kind == "button").map(|c| c.rect.1).max().unwrap_or(0);
+            println!("lowest row: {:?}", all.iter().filter(|c| c.kind == "button" && c.rect.1 >= low - 40).map(|c| (&c.name, c.rect.0, c.rect.1)).collect::<Vec<_>>());
+        }
+    }
 
     fn row(title: &str, about: &str) -> Row {
         let (kind, by) = about.split_once(" • ").unwrap_or((about, ""));
@@ -229,6 +296,25 @@ mod tests {
         // nothing like it: what Spotify puts first
         assert_eq!(pick(&page, "rainy evening vibes"), Some(0));
         assert_eq!(pick(&[], "starboy"), None);
+        // whether the page belongs to the search at all
+        assert!(fits(&page, "lost in time by tala anjum") && fits(&page, "talha anjum"));
+        assert!(!fits(&page, "sad songs") && !fits(&page, "starboy") && !fits(&[], "starboy"));
+        assert!(same_rows(&page, &page) && !same_rows(&page, &page[1..]));
+        assert!(is_track(&page[5], "Talha Anjum - Lost in Time (feat. Umair)") && !is_track(&page[5], "Someone - Another One"));
+    }
+
+    #[test]
+    fn a_mood_plays_a_playlist() {
+        let page = [
+            row("Sad Song", "Song • Someone"),
+            row("Somebody Sad", "Artist"),
+            row("Sad Hindi Songs", "Playlist • Someone"),
+            row("Sad Songs", "Playlist • Spotify"),
+        ];
+        assert_eq!(pick(&page, "sad songs"), Some(3));
+        assert_eq!(pick(&page, "sad hindi songs"), Some(2));
+        assert_eq!(pick(&page, "gym music"), Some(2));
+        assert_eq!(pick(&page, "sad song"), Some(0));
     }
 
     #[test]

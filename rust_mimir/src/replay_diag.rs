@@ -411,6 +411,7 @@ fn run_request(
                 is_complete: Some(crate::early_complete),
                 is_switch: crate::early_switch,
                 only_wake: crate::speech::is_only_wake,
+                nothing: crate::no_request,
                 holds_request: crate::holds_request,
                 quick: crate::quick_words,
             }

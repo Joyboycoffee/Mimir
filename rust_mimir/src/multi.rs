@@ -18,7 +18,7 @@ const COMMAND_VERBS: &[&str] = &[
     "delete", "cancel", "remind", "tell", "ask", "send", "put", "enable", "disable", "connect", "disconnect",
     "check", "read", "shut", "restart", "reboot", "volume", "bring", "toggle", "run", "give", "fire", "watch",
     "listen", "scroll", "zoom", "undo", "redo", "copy", "paste", "refresh", "reload", "click", "tap", "hide",
-    "point", "highlight", "number",
+    "point", "highlight", "number", "browse",
 ];
 
 /// Commands Mimir carries out on the PC itself (apps, media, typing, keys). Only these are split off
@@ -42,7 +42,8 @@ const FILLER: &[&str] = &[
     "could you", "would you", "will you", "you can", "i want you to", "i told you to", "i asked you to",
     "i need you to", "i would like you to", "i d like you to", "i said", "go ahead and", "and then", "and also",
     "after that", "afterwards", "and", "then", "also", "now", "okay", "ok", "so", "just", "kindly", "hey", "hi",
-    "hello", "yo", "bro", "dude", "man", "mate", "lad", "brother", "buddy",
+    "hello", "yo", "bro", "dude", "man", "mate", "lad", "brother", "buddy", "um", "umm", "uh", "uhh", "uhm", "hmm", "hm", "er", "erm", "ah", "oh", "well",
+    "yeah",
 ];
 
 /// How a right-hand part that is not itself a command can still be asked for:
@@ -148,6 +149,11 @@ fn core_words(s: &str) -> Vec<String> {
 
 fn starts_with_command(words: &[String]) -> bool {
     words.first().is_some_and(|w| COMMAND_VERBS.contains(&w.as_str()))
+}
+
+/// `text` starts with a word a command starts with ("Press F.").
+pub fn starts_as_command(text: &str) -> bool {
+    starts_with_command(&core_words(text))
 }
 
 /// Something Mimir does on the PC: "open X", "resume playing", "turn the volume up".
@@ -332,8 +338,9 @@ pub fn split_commands(text: &str) -> Vec<String> {
     if padded.contains(" good night ") || padded.contains(" goodnight ") {
         return vec![original.to_string()];
     }
-    // "turn the tube light on and then turn it off after 5 seconds" is one timed plan for the light
-    if crate::home::detect_device_plan(src, None).is_some() {
+    // "turn the tube light on and then turn it off after 5 seconds" is one timed plan for the light, and "play and
+    // pause" is one key
+    if crate::home::detect_device_plan(src, None).is_some() || crate::media::parse(src).is_some() {
         return vec![original.to_string()];
     }
 
@@ -387,8 +394,9 @@ pub fn split_commands(text: &str) -> Vec<String> {
                     && !SINGLE_WORD_COMMANDS.contains(&right_words[0].as_str());
                 !lone_word && !continues_same_app(&left_words, &right_words)
             } else {
-                // "Open Spotify. Who sings Starboy?": a question after a PC action gets its own answer
-                cut.sentence && is_local_action(&left_words) && right_words.len() >= 3 && is_question(src, next_end)
+                // "Open Spotify. Who sings Starboy?": a question after a PC action or a light gets its own answer
+                let done_here = is_local_action(&left_words) || crate::home::switches_now(&src[cur_start..cut.a]);
+                cut.sentence && done_here && right_words.len() >= 3 && is_question(src, next_end)
             }
         } else {
             // "Who did you call lazy? And also open Antigravity": chat first, then a PC action
@@ -432,6 +440,14 @@ mod tests {
             split_commands("Can you open anti-gravity and resume playing on Spotify?"),
             vec!["open anti-gravity", "resume playing on Spotify?"]
         );
+    }
+
+    #[test]
+    fn an_um_is_no_request_of_its_own() {
+        for t in ["Um, can you please search for something on Brave?", "Uh, okay, turn off the display.", "Oh. Open Spotify."] {
+            assert_eq!(split_commands(t), vec![t]);
+        }
+        assert_eq!(split_commands("Um, open Spotify and open Brave.").len(), 2);
     }
 
     #[test]

@@ -80,6 +80,9 @@ pub fn get_conversation(hub: &AntigravityHub, conv_id: &str) -> Result<Value, St
 }
 
 pub fn send_antigravity_prompt(hub: &AntigravityHub, prompt: &str) -> Result<String, String> {
+    if cfg!(test) {
+        return Ok(String::new()); // tests must not give Antigravity work
+    }
     let url = format!("http://127.0.0.1:{}/product.v1.ConversationService/CreateConversation", hub.http_port);
     let body = serde_json::json!({
         "title": format!("Voice Prompt: {}", prompt.chars().take(40).collect::<String>()),

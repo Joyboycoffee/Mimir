@@ -14,7 +14,7 @@ use crate::ha::HaClient;
 use crate::timer::format_duration_friendly;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A device Mimir switches on and off by name.
 #[derive(Debug)]
@@ -28,6 +28,9 @@ pub struct VoiceDevice {
 
 pub const TUBELIGHT_LOCAL_ENTITY: &str = "switch.my_room_tubelight_local";
 pub const TUBELIGHT_CLOUD_ENTITY: &str = "switch.my_room_tubelight_switch_1";
+/// The rule for the door in Home Assistant switches the tube light on when the door opens and off soon after it closes,
+/// as long as the light is still the door's own. This button makes it the user's: the rule leaves it alone.
+pub const KEEP_LIGHT_BUTTON: &str = "input_button.keep_door_light_on";
 
 pub const VOICE_DEVICES: &[VoiceDevice] = &[VoiceDevice {
     entity_id: TUBELIGHT_LOCAL_ENTITY,
@@ -54,8 +57,8 @@ pub struct DevicePlan {
 const LEADING: &[&str] = &[
     "hey mimir", "mimir", "uh", "uhh", "um", "umm", "hmm", "er", "erm", "ah", "oh", "okay", "ok", "so", "hey",
     "yo", "please", "kindly", "just", "now", "and", "also", "then", "can you please", "could you please",
-    "would you please", "will you please", "can you", "could you", "would you", "will you", "go ahead and",
-    "i said", "i told you to", "i asked you to", "i want you to", "i need you to", "i would like you to",
+    "would you please", "will you please", "can you", "could you", "would you", "will you", "you can", "you may",
+    "you should", "i want to", "id like to", "go ahead and", "i said", "i told you to", "i asked you to", "i want you to", "i need you to", "i would like you to",
     "id like you to", "come on", "lad", "mate", "bro", "brother", "buddy", "dude", "man", "son", "maybe",
     "quickly", "quick",
 ];
@@ -64,13 +67,16 @@ const LEADING: &[&str] = &[
 const TRAILING: &[&str] = &[
     "please", "for me", "now", "right now", "again", "quickly", "already", "too", "as well", "lad", "mate",
     "bro", "brother", "buddy", "dude", "man", "son", "mimir", "thanks", "thank you", "will you", "would you",
-    "could you", "can you", "ok", "okay", "in my room", "in the room", "in here", "or so",
+    "could you", "can you", "ok", "okay", "in my room", "in the room", "in here", "or so", "quick", "real quick",
+    "really quick", "fast", "real fast", "more", "longer",
 ];
 
 /// Words between the steps of one request: "turn it on and then after 5 seconds turn it off".
 const JOINERS: &[&str] = &["and then", "and after that", "after that", "and afterwards", "afterwards", "then", "and"];
 
 const VERBS: &[&str] = &["turn", "switch", "put", "power", "flip", "flick", "shut"];
+/// "keep the light on", "leave it on": said while the door's rule is about to switch it off.
+const KEEP_VERBS: &[&str] = &["keep", "leave"];
 const DETERMINERS: &[&str] = &["the", "my", "that", "this", "our", "all"];
 /// "after 5 seconds", "in 10 minutes", "within a minute"
 const DELAY_WORDS: &[&str] = &["after", "in", "within"];
@@ -121,7 +127,7 @@ enum Part {
 /// (timed or not, plus filler such as "please"), else None. `it` is the device "it" means when the
 /// request itself names none: the one switched in the request just before.
 pub fn detect_device_plan(text: &str, it: Option<&'static VoiceDevice>) -> Option<DevicePlan> {
-    let cleaned = crate::speech::fix_misheard_names(text);
+    let cleaned = plain_lengths(&crate::speech::fix_misheard_names(text));
     // Commas usually part the steps ("turn it on, wait 5 seconds, then turn it off"), but speech-to-text
     // also puts them round a hesitation ("turn off the, uh, tube light")
     parts_of(&cleaned, true)
@@ -183,7 +189,7 @@ fn plan_of(parts: Vec<Part>, it: Option<&'static VoiceDevice>) -> Option<DeviceP
 /// "in five seconds", "make it about a minute". None for anything else.
 pub fn spoken_wait(text: &str) -> Option<u64> {
     let mut found = None;
-    for chunk in text.split(['.', ',', '?', '!', ';', ':']) {
+    for chunk in plain_lengths(text).split(['.', ',', '?', '!', ';', ':']) {
         let toks = with_durations(&chunk_words(chunk));
         let mut t = strip_filler(&toks);
         if let [m, i, rest @ ..] = t {
@@ -255,6 +261,124 @@ pub fn claims_a_switch(request: &str, reply: &str) -> bool {
     names_a_light && (has("on") || has("off")) && !negated
 }
 
+/// The same right after a light order, for a request without a verb: "Give me another 40 seconds." -> "Tube light's back on,
+/// another 40 seconds on the clock." (23 Dec, twice, and it stayed dark).
+pub fn says_it_is_switched(request: &str, reply: &str) -> bool {
+    const BEFORE: &[&str] = &["back", "now", "its", "it", "is", "are", "light", "lights", "tubelight"];
+    const DENIES: &[&str] = &["not", "didnt", "couldnt", "cant", "cannot", "wont", "unable", "failed", "sorry", "dont", "isnt", "never", "if", "when", "still"];
+    let asked = chunk_words(request);
+    if asked.first().is_some_and(|w| QUESTION_WORDS.contains(&w.as_str())) || !recently_asked() {
+        return false;
+    }
+    reply.split_inclusive(['.', '!', '?', ';']).filter(|s| !s.ends_with('?')).any(|s| {
+        let w = chunk_words(s);
+        let state = |i: usize| matches!(w[i].as_str(), "on" | "off");
+        let ends = |i: usize| w.get(i + 1).map_or(true, |n| matches!(n.as_str(), "now" | "lad" | "again" | "for" | "another" | "and" | "brother" | "mate" | "man"));
+        !w.iter().any(|x| DENIES.contains(&x.as_str())) && (1..w.len()).any(|i| state(i) && BEFORE.contains(&w[i - 1].as_str()) && ends(i))
+    })
+}
+
+/// The last light order, for what is said about it next: "give me another 40 seconds" once it is over, "it never turned on".
+struct Last {
+    device: &'static VoiceDevice,
+    steps: Vec<(u64, bool)>,
+    at: Instant,
+    /// What its last timed step did, and when
+    over: Option<(bool, Instant)>,
+}
+
+static LAST: Mutex<Option<Last>> = Mutex::new(None);
+/// "Give me another minute" may come this long after the light went off
+const AGAIN_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// A complaint is about the light order this long before it
+const COMPLAINT_WITHIN: Duration = Duration::from_secs(3 * 60);
+
+fn last() -> std::sync::MutexGuard<'static, Option<Last>> {
+    LAST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remember(device: &'static VoiceDevice, steps: &[(u64, bool)]) {
+    *last() = Some(Last { device, steps: steps.to_vec(), at: Instant::now(), over: None });
+}
+
+fn recently_asked() -> bool {
+    last().as_ref().is_some_and(|l| l.at.elapsed() < COMPLAINT_WITHIN || l.over.is_some_and(|(_, at)| at.elapsed() < COMPLAINT_WITHIN))
+}
+
+/// When a timed light order ended with the light off, if that was a moment ago.
+pub fn went_off() -> Option<Instant> {
+    last().as_ref()?.over.filter(|(on, at)| !on && at.elapsed() < AGAIN_WITHIN).map(|(_, at)| at)
+}
+
+/// On right away, and off after `secs`: the light he named, else the one that has just gone off.
+pub fn on_for(secs: u64, named: bool) -> Option<DevicePlan> {
+    let device = if named { &VOICE_DEVICES[0] } else { went_off().and_then(|_| last().as_ref().map(|l| l.device))? };
+    Some(DevicePlan { device, steps: vec![(0, true), (secs, false)], then: None })
+}
+
+/// "It never turned on", "the lights are still off": the order before, once more.
+pub fn not_done(text: &str) -> Option<DevicePlan> {
+    let want = should_be(text)?;
+    let l = last();
+    let l = l.as_ref()?;
+    let steps = if l.steps.first() == Some(&(0, want)) && l.at.elapsed() < COMPLAINT_WITHIN {
+        l.steps.clone()
+    } else if l.over.is_some_and(|(on, at)| on == want && at.elapsed() < COMPLAINT_WITHIN) {
+        vec![(0, want)]
+    } else {
+        return None;
+    };
+    Some(DevicePlan { device: l.device, steps, then: None })
+}
+
+/// What a complaint about the light wants: "still off" and "never turned on" want it on.
+fn should_be(text: &str) -> Option<bool> {
+    const NO: &[&str] = &["never", "didnt", "hasnt", "wasnt", "isnt", "doesnt", "arent", "havent", "wont", "werent", "nothing", "not"];
+    const BETWEEN: &[&str] = &[
+        "turn", "turned", "turning", "switch", "switched", "switching", "go", "goes", "went", "gone", "come", "came", "coming", "been", "be", "get", "got", "even",
+        "actually", "really", "the", "light", "lights", "tubelight", "it", "yet", "properly", "at", "all",
+    ];
+    // "The light didn't turn on when I came in" tells of something, "the fan is still on" is about something else
+    const ELSE: &[&str] = &[
+        "yesterday", "morning", "night", "earlier", "always", "sometimes", "usually", "every", "when", "if", "because", "until", "till", "after", "before", "why",
+        "how", "fan", "fans", "ac", "tv", "pc", "computer", "laptop", "music", "song", "spotify", "phone", "server", "speaker", "speakers", "screen", "monitor", "door",
+        "video", "game", "wifi", "bluetooth", "charger", "timer", "alarm", "mic", "microphone",
+    ];
+    let all = chunk_words(&crate::speech::fix_misheard_names(text));
+    let has = |list: &[&str]| all.iter().any(|w| list.contains(&w.as_str()));
+    if all.len() > 16 || has(ELSE) || !(has(&["light", "lights", "tubelight", "it", "its", "they"]) || all.len() <= 4) {
+        return None;
+    }
+    let corrected = all.windows(2).any(|w| w[0] == "i" && matches!(w[1].as_str(), "mean" | "meant"));
+    // the state he names, and whether he says that it is not so
+    let mut said: Option<(bool, bool)> = None;
+    for clause in text.split(['.', ',', '?', '!', ';']) {
+        let w = chunk_words(&crate::speech::fix_misheard_names(clause));
+        let Some(at) = w.iter().rposition(|x| x == "on" || x == "off") else { continue };
+        let on = w[at] == "on";
+        if let Some((state, _)) = &mut said {
+            // "It never turned off. Turned on, I mean."
+            if corrected {
+                *state = on;
+            }
+            continue;
+        }
+        if QUESTION_WORDS.contains(&w[0].as_str()) {
+            return None;
+        }
+        let i = w[..at].iter().rposition(|x| !BETWEEN.contains(&x.as_str()))?;
+        let not_so = match w[i].as_str() {
+            "still" => false,
+            // "do not turn on", "please not on"
+            "not" if i > 0 && !matches!(w[i - 1].as_str(), "did" | "is" | "are" | "was" | "has" | "its" | "it" | "light" | "lights" | "tubelight" | "still" | "does" | "were") => return None,
+            x if NO.contains(&x) => true,
+            _ => return None,
+        };
+        said = Some((on, not_so));
+    }
+    said.map(|(on, not_so)| on == not_so)
+}
+
 /// Add a step. Repeating the state the step before left, with no wait, adds nothing ("on. on.");
 /// the opposite with no wait ("on and off") is not a plan.
 fn push_step(steps: &mut Vec<(u64, bool)>, delay: u64, on: bool) -> Option<()> {
@@ -284,10 +408,11 @@ pub fn run_device_plan(ha: &HaClient, plan: DevicePlan) -> (String, bool) {
         now = Some(on);
         later = &later[1..];
     }
+    remember(dev, &plan.steps);
     if later.is_empty() {
         end_plan(dev.entity_id, id);
     } else {
-        run_later(ha.clone(), dev, id, later.to_vec());
+        run_later(ha.clone(), dev, id, later.to_vec(), now.is_none());
     }
     let mut reply = match (plan.then, now) {
         (None, _) => describe(dev.name, now, later),
@@ -351,6 +476,9 @@ fn try_single_entity(
         }
         return (Err(SwitchFailure::HaDown), true);
     }
+    if service == "turn_on" {
+        take_from_the_door(ha, entity_id);
+    }
     let res = ha.call_service(domain, service, entity_id, data);
     println!("[local-ha] {}.{}({}) -> {}", domain, service, entity_id, res);
     if res["ok"].as_bool() == Some(true) {
@@ -395,7 +523,16 @@ fn switch_with_fallback_inner(
     }
 }
 
-/// Call a Home Assistant service on `entity_id`, falling back to its backup entity when offline.
+/// Whoever asks Mimir for the light wants it to stay on: without this, "turn on the light" while the door's light is
+/// still on changed nothing, and the door's rule switched it off a few seconds later.
+fn take_from_the_door(ha: &HaClient, entity_id: &str) {
+    if matches!(entity_id, TUBELIGHT_LOCAL_ENTITY | TUBELIGHT_CLOUD_ENTITY) {
+        ha.call_service("input_button", "press", KEEP_LIGHT_BUTTON, None);
+    }
+}
+
+/// Call a Home Assistant service on `entity_id`, falling back to its backup entity when offline. For the chat model
+/// and the Page Down key; like a spoken command, it replaces what an earlier one still had waiting for the device.
 pub fn call_service_with_fallback(
     ha: &HaClient,
     domain: &str,
@@ -403,8 +540,14 @@ pub fn call_service_with_fallback(
     entity_id: &str,
     data: Option<&serde_json::Value>,
 ) -> (String, serde_json::Value) {
+    drop_waiting_steps(entity_id);
     match switch_with_fallback_inner(ha, domain, service, entity_id, data) {
-        (Ok((used, _)), res) => (used, res),
+        (Ok((used, _)), res) => {
+            if let (Some(d), "turn_on" | "turn_off") = (voice_device(entity_id), service) {
+                remember(d, &[(0, service == "turn_on")]);
+            }
+            (used, res)
+        }
         (Err(_), res) => (entity_id.to_string(), res),
     }
 }
@@ -432,19 +575,55 @@ fn switch_now(ha: &HaClient, dev: &VoiceDevice, on: bool) -> Result<(), String> 
     }
 }
 
+/// How long after the request Mimir's answer may start, and how long it can hold up the first wait.
+const ANSWER_STARTS_WITHIN: Duration = Duration::from_secs(5);
+const ANSWER_ENDS_WITHIN: Duration = Duration::from_secs(15);
+
+/// When the first wait of a plan begins: once Mimir has finished saying "... and after 30 seconds it'll be off". It
+/// used to begin when the light came on. On 22 Dec it was on for exactly 30 seconds, but Mimir talked for the first 7,
+/// so for the user it went off after 23. Without a spoken answer it begins with the request.
+fn once_it_is_said(asked: Instant, first_wait: Duration, speaking: impl Fn() -> bool) -> Instant {
+    const LOOK: Duration = Duration::from_millis(40);
+    while !speaking() {
+        if asked.elapsed() + LOOK >= first_wait.min(ANSWER_STARTS_WITHIN) {
+            return asked;
+        }
+        std::thread::sleep(LOOK);
+    }
+    while speaking() && asked.elapsed() < ANSWER_ENDS_WITHIN {
+        std::thread::sleep(LOOK);
+    }
+    Instant::now()
+}
+
 /// The steps after the first, in a background thread: no timer, no alarm, nothing said, only a line
-/// in mimir.log. A newer plan for the same device stops whatever is still waiting here.
-fn run_later(ha: HaClient, dev: &'static VoiceDevice, id: u64, steps: Vec<(u64, bool)>) {
+/// in mimir.log. A newer plan for the same device stops whatever is still waiting here. `as_it_is`: nothing is
+/// switched right now, the light stays as it is until the first step.
+fn run_later(ha: HaClient, dev: &'static VoiceDevice, id: u64, steps: Vec<(u64, bool)>, as_it_is: bool) {
+    let asked = Instant::now();
     std::thread::spawn(move || {
+        let Some(&(first_wait, first_on)) = steps.first() else { return };
+        // "turn it off in 30 seconds": on until then, also when the door switched it on
+        if as_it_is && !first_on {
+            take_from_the_door(&ha, dev.entity_id);
+        }
+        let mut from = once_it_is_said(asked, Duration::from_secs(first_wait), crate::audio::is_speaking);
         for (delay, on) in steps {
-            std::thread::sleep(Duration::from_secs(delay));
+            wait_for_step(dev.entity_id, id, from + Duration::from_secs(delay), on);
             if !is_current(dev.entity_id, id) {
                 return;
             }
             let msg = match switch_now(&ha, dev, on) {
-                Ok(()) => format!("Timed switch: {} {}", dev.name, if on { "on" } else { "off" }),
+                Ok(()) => {
+                    if let Some(l) = last().as_mut().filter(|l| l.device.entity_id == dev.entity_id) {
+                        l.over = Some((on, Instant::now()));
+                    }
+                    let after = asked.elapsed().as_secs_f32();
+                    format!("Timed switch: {} {} ({:.1} s after it was asked)", dev.name, on_off(on), after)
+                }
                 Err(why) => format!("Timed switch failed: {}", why),
             };
+            from = Instant::now();
             match ha.base_dir() {
                 Some(dir) => crate::log_line(&dir, &msg),
                 None => println!("{}", msg),
@@ -454,31 +633,134 @@ fn run_later(ha: HaClient, dev: &'static VoiceDevice, id: u64, steps: Vec<(u64, 
     });
 }
 
-/// Per device: the number of its newest plan, and whether that plan still has steps waiting.
-fn plans() -> &'static Mutex<HashMap<&'static str, (u64, bool)>> {
-    static PLANS: OnceLock<Mutex<HashMap<&'static str, (u64, bool)>>> = OnceLock::new();
+/// The newest plan of a device.
+struct Waiting {
+    /// Its number: an older plan stops when this is not its own any more
+    id: u64,
+    /// It still has steps waiting
+    waits: bool,
+    asked: Instant,
+    /// When its next step comes and what that switches; None while Mimir still answers
+    next: Option<(Instant, bool)>,
+    /// "30 seconds more" for that step
+    more: Duration,
+}
+
+fn plans() -> &'static Mutex<HashMap<&'static str, Waiting>> {
+    static PLANS: OnceLock<Mutex<HashMap<&'static str, Waiting>>> = OnceLock::new();
     PLANS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// A new plan for `entity`: earlier ones stop. Its number, and whether an earlier one had steps waiting.
 fn begin_plan(entity: &'static str) -> (u64, bool) {
     let mut all = plans().lock().unwrap();
-    let entry = all.entry(entity).or_insert((0, false));
-    let replaced = entry.1;
-    *entry = (entry.0 + 1, true);
-    (entry.0, replaced)
+    let (last, replaced) = all.get(entity).map_or((0, false), |p| (p.id, p.waits));
+    all.insert(entity, Waiting { id: last + 1, waits: true, asked: Instant::now(), next: None, more: Duration::ZERO });
+    (last + 1, replaced)
+}
+
+/// Something newer was asked for the device behind `entity_id`, not as a plan: the steps still waiting are dropped.
+pub fn drop_waiting_steps(entity_id: &str) {
+    if let Some(d) = voice_device(entity_id) {
+        let (id, _) = begin_plan(d.entity_id);
+        end_plan(d.entity_id, id);
+    }
+}
+
+/// The device behind an entity, also when that is its backup.
+pub fn voice_device(entity_id: &str) -> Option<&'static VoiceDevice> {
+    VOICE_DEVICES.iter().find(|d| d.entity_id == entity_id || fallback_entity_for(d.entity_id) == Some(entity_id))
 }
 
 fn is_current(entity: &str, id: u64) -> bool {
-    plans().lock().unwrap().get(entity).is_some_and(|e| e.0 == id)
+    plans().lock().unwrap().get(entity).is_some_and(|p| p.id == id)
+}
+
+/// Sleeps until `at`, and longer when he asks for more time meanwhile.
+fn wait_for_step(entity: &str, id: u64, at: Instant, on: bool) {
+    let set = |f: &dyn Fn(&mut Waiting)| {
+        if let Some(p) = plans().lock().unwrap().get_mut(entity).filter(|p| p.id == id) {
+            f(p);
+        }
+    };
+    set(&|p| p.next = Some((at, on)));
+    loop {
+        let more = plans().lock().unwrap().get(entity).filter(|p| p.id == id).map_or(Duration::ZERO, |p| p.more);
+        let left = (at + more).saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left);
+    }
+    set(&|p| (p.next, p.more) = (None, Duration::ZERO));
 }
 
 fn end_plan(entity: &str, id: u64) {
-    if let Some(e) = plans().lock().unwrap().get_mut(entity) {
-        if e.0 == id {
-            e.1 = false;
+    if let Some(p) = plans().lock().unwrap().get_mut(entity) {
+        if p.id == id {
+            p.waits = false;
         }
     }
+}
+
+/// When the newest switch that still waits was asked for.
+pub fn waiting_since() -> Option<Instant> {
+    plans().lock().unwrap().values().filter(|p| p.waits).map(|p| p.asked).max()
+}
+
+/// Gives the newest switch that waits `secs` more. What to say; None when nothing waits.
+pub fn wait_longer(secs: u64) -> Option<String> {
+    let mut all = plans().lock().unwrap();
+    let (entity, p) = all.iter_mut().filter(|(_, p)| p.waits).max_by_key(|(_, p)| p.asked)?;
+    p.more += Duration::from_secs(secs);
+    let name = voice_device(entity).map_or("light", |d| d.name);
+    let added = format!("{} more, lad", capitalized(&format_duration_friendly(secs)));
+    Some(match p.next {
+        Some((at, on)) => {
+            let left = (at + p.more).saturating_duration_since(Instant::now()).as_secs_f32().round() as u64;
+            format!("{}. The {} goes {} in {}.", added, name, on_off(on), format_duration_friendly(left))
+        }
+        None => format!("{}, for the {}.", added, name),
+    })
+}
+
+/// "Add 30 seconds more to the light timer", "make it a minute longer", "keep it on for another 30 seconds".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Longer {
+    pub secs: u64,
+    /// He named the light, or something that is "on"
+    pub light: bool,
+    /// He named the light itself
+    pub named: bool,
+    pub timer: bool,
+}
+
+pub fn asks_longer(text: &str) -> Option<Longer> {
+    let words = chunk_words(&plain_lengths(&crate::speech::fix_misheard_names(text)));
+    let all = with_durations(&words);
+    let toks = strip_filler(&all);
+    let mut lengths = toks.iter().filter_map(|t| if let Tok::Dur(d) = t { Some(*d) } else { None });
+    let (secs, None) = (lengths.next()?, lengths.next()) else { return None };
+    const MAY_BE_SAID: &[&str] = &[
+        "add", "extend", "increase", "lengthen", "prolong", "make", "give", "keep", "leave", "let", "stay", "put", "set", "turn", "wait", "more", "extra",
+        "additional", "longer", "it", "that", "this", "the", "my", "a", "to", "by", "for", "of", "on", "timer", "timers", "alarm", "countdown",
+        "tubelight", "light", "lights", "we", "i", "you", "just", "running", "current", "now", "time", "me", "please", "and", "last", "than",
+        "before", "also", "some", "should", "need", "want", "can", "could", "would", "be", "is", "have",
+    ];
+    if toks.iter().any(|t| matches!(t, Tok::W(w) if !MAY_BE_SAID.contains(&w.as_str()))) {
+        return None;
+    }
+    let word = |i: usize| if let Some(Tok::W(w)) = toks.get(i) { w.as_str() } else { "" };
+    let has = |list: &[&str]| toks.iter().any(|t| is_word(t, list));
+    let at = toks.iter().position(|t| matches!(t, Tok::Dur(_)))?;
+    // "add a timer for 30 seconds" and "one more timer" ask for a new one
+    let new_one = (0..toks.len()).any(|i| matches!(word(i), "a" | "more" | "extra" | "additional") && matches!(word(i + 1), "timer" | "alarm" | "countdown"));
+    let said_more = words.iter().any(|w| matches!(w.as_str(), "more" | "extra" | "additional" | "another" | "longer"));
+    let adds = (at > 0 && word(at - 1) == "add") || has(&["extend", "increase", "lengthen", "prolong"]);
+    let timer = has(&["timer", "timers", "alarm", "countdown"]);
+    let named = has(&["tubelight", "light", "lights"]);
+    let light = named || (!timer && has(&["on"]) && has(KEEP_VERBS));
+    (secs > 0 && secs <= MAX_WAIT_SECS && !new_one && (said_more || adds)).then_some(Longer { secs, light, named, timer })
 }
 
 /// "Tube light's on, and after 5 seconds it'll be off, as you asked, lad."
@@ -587,25 +869,94 @@ fn with_durations(words: &[String]) -> Vec<Tok> {
     out
 }
 
+/// "1.5 minutes" -> "90 seconds" and "2\u{bd} hours" -> "2 and a half hours": all that follows takes the dot for the end of
+/// a sentence.
+pub fn plain_lengths(text: &str) -> String {
+    if !text.contains(['.', '/', '\u{bd}']) {
+        return text.to_string();
+    }
+    let spaced = text.replace('\u{bd}', " 1/2 ");
+    let words: Vec<&str> = spaced.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        if w == "1/2" {
+            let after_a_number = out.last().is_some_and(|p| read_number(&[p.to_lowercase()]).is_some());
+            out.push(if after_a_number { "and a half" } else { "half a" }.into());
+            i += 1;
+            continue;
+        }
+        let next = words.get(i + 1).copied().unwrap_or("");
+        let unit = next.trim_end_matches(|c: char| !c.is_alphanumeric());
+        match (w.contains('.').then(|| w.parse::<f64>().ok()).flatten(), unit_secs(&unit.to_lowercase())) {
+            (Some(n), Some(secs)) if n > 0.0 => {
+                out.push(format!("{} seconds{}", (n * secs as f64).round() as u64, &next[unit.len()..]));
+                i += 2;
+            }
+            _ => {
+                out.push(w.to_string());
+                i += 1;
+            }
+        }
+    }
+    out.join(" ")
+}
+
+/// The first length of time in `text`, in seconds: "set a timer for one and a half minutes".
+pub fn first_length(text: &str) -> Option<u64> {
+    let words = chunk_words(&plain_lengths(text));
+    (0..words.len()).find_map(|i| read_duration(&words[i..])).map(|(secs, _)| secs)
+}
+
 /// A spoken duration at the start of `w`, in seconds, and how many words it took: "5 seconds",
 /// "an hour", "half an hour", "1 hour 30 minutes", "2 minutes and 30 seconds", "twenty five seconds".
 fn read_duration(w: &[String]) -> Option<(u64, usize)> {
-    let at = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
-    if at(0) == "half" && matches!(at(1), "an" | "a") && unit_secs(at(2)) == Some(3600) {
-        return Some((1800, 3));
-    }
-    let mut total = 0;
+    let mut total: u64 = 0;
     let mut used = 0;
-    while let Some((n, k)) = read_number(&w[used..]) {
-        let Some(unit) = unit_secs(at(used + k)) else { break };
-        total += n * unit;
-        used += k + 1;
+    while let Some((secs, k)) = read_length(&w[used..]) {
+        total = total.saturating_add(secs);
+        used += k;
         // "2 minutes and 30 seconds"
-        if at(used) == "and" && read_number(&w[used + 1..]).is_some_and(|(_, k2)| unit_secs(at(used + 1 + k2)).is_some()) {
+        if w.get(used).is_some_and(|x| x == "and") && read_length(&w[used + 1..]).is_some() {
             used += 1;
         }
     }
     (used > 0).then_some((total, used))
+}
+
+/// One number and its unit: "5 seconds", "30 more seconds", "half a minute", "quarter of an hour", "one and a half
+/// minute", "an hour and a half" (23 Dec: the halves were not understood).
+fn read_length(w: &[String]) -> Option<(u64, usize)> {
+    let at = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
+    let skip = |i: usize, list: &[&str]| i + usize::from(list.contains(&at(i)));
+    let i = skip(0, &["a"]);
+    let part = match (at(i), at(i + 1)) {
+        ("half", _) => Some((1, 2, i + 1)),
+        ("quarter", _) => Some((1, 4, i + 1)),
+        ("three", "quarters") => Some((3, 4, i + 2)),
+        _ => None,
+    };
+    if let Some((up, down, i)) = part {
+        let i = skip(skip(i, &["of"]), &["a", "an"]);
+        return unit_secs(at(i)).map(|u| (u * up / down, i + 1));
+    }
+    let (n, i) = read_number(w)?;
+    let i = skip(i, &["more", "extra", "additional"]);
+    let and_a_half = |i: usize| {
+        let half = skip(i + 1, &["a"]);
+        (at(i) == "and" && at(half) == "half").then_some(half + 1)
+    };
+    // "two and a half minutes"
+    if let Some(j) = and_a_half(i) {
+        return unit_secs(at(j)).map(|u| (n.saturating_mul(u) + u / 2, j + 1));
+    }
+    let unit = unit_secs(at(i))?;
+    // "an hour and a half", not "an hour and half a minute"
+    match and_a_half(i + 1).filter(|j| unit_secs(at(skip(*j, &["a", "an"]))).is_none()) {
+        Some(j) => Some((n.saturating_mul(unit) + unit / 2, j)),
+        None => Some((n.saturating_mul(unit), i + 1)),
+    }
 }
 
 fn unit_secs(u: &str) -> Option<u64> {
@@ -622,6 +973,10 @@ fn read_number(w: &[String]) -> Option<(u64, usize)> {
     let first = w.first()?.as_str();
     if let Ok(n) = first.parse::<u64>() {
         return Some((n, 1));
+    }
+    // "for another 30 seconds", "another minute"
+    if first == "another" {
+        return Some(read_number(&w[1..]).map_or((1, 1), |(n, k)| (n, k + 1)));
     }
     // "a couple of minutes", "couple seconds"
     let lead = usize::from(first == "a" && w.get(1).is_some_and(|s| s == "couple"));
@@ -802,6 +1157,10 @@ fn parse_command(w: &[&str]) -> Option<(Target, bool)> {
         return particle(p).map(|on| (Target::It, on));
     }
     let (first, rest) = w.split_first()?;
+    if KEEP_VERBS.contains(first) {
+        let (p, obj) = rest.split_last()?;
+        return Some((target(obj)?, particle(p)?));
+    }
     if VERBS.contains(first) {
         let allowed = |on: bool| !(*first == "shut" && on); // "shut off", never "shut on"
         // "turn on the X"
@@ -847,13 +1206,18 @@ fn target(words: &[&str]) -> Option<Target> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::Instant;
 
     const TUBE: &str = TUBELIGHT_LOCAL_ENTITY;
+    /// The door's rule told to leave the light alone.
+    const LET_GO: &str = "press input_button.keep_door_light_on";
+    /// Held by each test that runs a plan for the tube light itself (a plan replaces the plans for its device) or
+    /// that has a step waiting (it waits while another test pretends to speak).
+    pub static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     fn plan(s: &str) -> Option<Vec<(u64, bool)>> {
         detect_device_plan(s, None).map(|p| {
@@ -866,6 +1230,149 @@ mod tests {
     /// A plan whose last time was cut off: the steps for right now, and the state to ask about.
     fn unfinished(s: &str, it: Option<&'static VoiceDevice>) -> Option<(Vec<(u64, bool)>, bool)> {
         detect_device_plan(s, it).and_then(|p| Some((p.steps, p.then?)))
+    }
+
+    #[test]
+    fn halves_and_points_in_a_length_of_time() {
+        for (said, secs) in [
+            ("one and a half minute", 90),
+            ("two and a half minutes", 150),
+            ("one and half minutes", 90),
+            ("a minute and a half", 90),
+            ("an hour and a half", 5400),
+            ("half a minute", 30),
+            ("half an hour", 1800),
+            ("a half hour", 1800),
+            ("quarter of an hour", 900),
+            ("three quarters of an hour", 2700),
+            ("1.5 minutes", 90),
+            ("1\u{bd} hours", 5400),
+            ("1 1/2 hours", 5400),
+            ("0.5 hours", 1800),
+            ("1 hour 30 minutes", 5400),
+            ("2 minutes and 30 seconds", 150),
+            ("an hour and half a minute", 3630),
+            ("twenty five seconds", 25),
+            ("30 more seconds", 30),
+            ("another 30 seconds", 30),
+            ("another minute", 60),
+        ] {
+            assert_eq!(first_length(&format!("set a timer for {}", said)), Some(secs), "{}", said);
+            assert_eq!(spoken_wait(&format!("after {}.", said)), Some(secs), "{}", said);
+            assert_eq!(plan(&format!("Can you turn on the tube light for {}?", said)), Some(vec![(0, true), (secs, false)]), "{}", said);
+        }
+        for t in ["and a half", "half", "a half of it", "more seconds", "three", "version 1.5 of it"] {
+            assert_eq!(first_length(t), None, "{}", t);
+        }
+    }
+
+    /// 23 Dec: it set a second timer of 30 seconds.
+    #[test]
+    fn more_time_for_what_waits() {
+        let of = |t: &str| asks_longer(t).map(|l| (l.secs, l.light, l.timer));
+        assert_eq!(of("Add 30 seconds more to the light timer we just set."), Some((30, true, true)));
+        assert_eq!(of("add 5 minutes to the timer"), Some((300, false, true)));
+        assert_eq!(of("Can you extend the timer by one and a half minutes?"), Some((90, false, true)));
+        assert_eq!(of("make it 30 seconds longer"), Some((30, false, false)));
+        assert_eq!(of("30 more seconds please"), Some((30, false, false)));
+        assert_eq!(of("give me another minute"), Some((60, false, false)));
+        assert_eq!(of("Keep the light on for another 30 seconds."), Some((30, true, false)));
+        assert_eq!(of("leave it on for 2 more minutes"), Some((120, true, false)));
+        for t in [
+            "set a timer for 30 seconds",
+            "add a timer for 5 minutes",
+            "one more timer for 10 minutes",
+            "set another timer for 30 seconds",
+            "turn off the light in another 30 seconds",
+            "turn on the light for 30 seconds",
+            "remind me in 5 more minutes to drink water",
+            "add milk to the list",
+            "wait 5 seconds",
+        ] {
+            assert_eq!(of(t), None, "{}", t);
+        }
+    }
+
+    /// 23 Dec, 7:45 and 7:52 PM: the light only came on, or not at all.
+    #[test]
+    fn more_light_after_it_went_off_and_an_order_that_did_nothing() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let of = |t: &str| asks_longer(t).map(|l| (l.secs, l.named));
+        assert_eq!(of("Turn, keep the light on for another 20 seconds."), Some((20, true)));
+        assert_eq!(of("Turn on the light for another minute."), Some((60, true)));
+        assert_eq!(on_for(20, true).unwrap().steps, vec![(0, true), (20, false)]);
+
+        *last() = None;
+        assert!(on_for(40, false).is_none() && not_done("Lights are still off, man.").is_none());
+        remember(&VOICE_DEVICES[0], &[(0, true), (40, false)]);
+        assert!(on_for(40, false).is_none(), "it is still on");
+        // "on" did nothing: the whole order again
+        for t in [
+            "But it never turned off. Turned on, I mean.",
+            "Lights are still off, man. What are you doing?",
+            "The light didn't turn on.",
+            "You did not turn on the light, bro",
+            "It's still not on.",
+            "Still off.",
+            "It hasn't come on yet.",
+        ] {
+            assert_eq!(not_done(t).map(|p| p.steps), Some(vec![(0, true), (40, false)]), "{}", t);
+        }
+        for t in [
+            "The light is still on.",
+            "Why is the light still off?",
+            "Is it still off?",
+            "Don't turn on the light.",
+            "Please do not turn on the light",
+            "The fan is still off.",
+            "The light didn't turn on when I opened the door.",
+            "I did not ask you to turn on the light",
+            "It never gets old, being on top of things",
+            "Turn off the light.",
+        ] {
+            assert!(not_done(t).is_none(), "{}", t);
+        }
+        // it went off: more of it, and "still on" is about the end
+        last().as_mut().unwrap().over = Some((false, Instant::now()));
+        assert_eq!(on_for(40, false).unwrap().steps, vec![(0, true), (40, false)]);
+        assert_eq!(not_done("The light is still on.").map(|p| p.steps), Some(vec![(0, false)]));
+
+        for (asked, said) in [
+            ("Give me another 40 seconds.", "Tube light's back on, another 40 seconds on the clock, brother."),
+            ("But it never turned off. Turned on, I mean.", "My bad, you're right. It's on now, 40 seconds from this moment."),
+        ] {
+            assert!(says_it_is_switched(asked, said), "{}", said);
+        }
+        for (asked, said) in [
+            ("Is it on?", "Yes, it's on now."),
+            ("Thanks.", "Sorry, it's not on, lad."),
+            ("Thanks.", "Do you want it back on?"),
+            ("Play something.", "Based on what you like, it's on you to choose."),
+            ("What a day.", "It's on the house, lad."),
+        ] {
+            assert!(!says_it_is_switched(asked, said), "{}", said);
+        }
+        *last() = None;
+        assert!(!says_it_is_switched("Give me another 40 seconds.", "Tube light's back on."));
+    }
+
+    #[test]
+    fn a_waiting_switch_gets_longer() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, _) = begin_plan(TUBE);
+        assert_eq!(wait_longer(30).as_deref(), Some("30 seconds more, lad, for the tube light."));
+        end_plan(TUBE, id);
+        assert!(waiting_since().is_none() && wait_longer(30).is_none());
+        let (id, _) = begin_plan(TUBE);
+        let start = Instant::now();
+        let step = std::thread::spawn(move || wait_for_step(TUBE, id, start + Duration::from_millis(700), false));
+        std::thread::sleep(Duration::from_millis(350));
+        let said = wait_longer(1).unwrap();
+        assert!(said.starts_with("1 second more, lad. The tube light goes off in 1 second"), "{}", said);
+        step.join().unwrap();
+        let took = start.elapsed().as_millis();
+        assert!((1690..2200).contains(&took), "{} ms", took);
+        end_plan(TUBE, id);
     }
 
     #[test]
@@ -1112,6 +1619,43 @@ mod tests {
     }
 
     #[test]
+    fn keep_and_real_quick() {
+        // 22 Dec, 7:44 PM: this went to the chat model and took 2.7 seconds
+        assert_eq!(plan("Turn on that tube light real quick."), Some(vec![(0, true)]));
+        assert_eq!(plan("Quick, turn on the light"), Some(vec![(0, true)]));
+        for s in ["Keep the light on.", "Please keep the tube light on, lad.", "Leave the lights on"] {
+            assert_eq!(plan(s), Some(vec![(0, true)]), "{s}");
+        }
+        assert_eq!(plan("keep the light on for 5 minutes"), Some(vec![(0, true), (300, false)]));
+        assert_eq!(plan("leave the light off"), Some(vec![(0, false)]));
+        assert_eq!(detect_device_plan("leave it on", Some(&VOICE_DEVICES[0])).map(|p| p.steps), Some(vec![(0, true)]));
+        for s in [
+            "Leave it on",
+            "Keep the light",
+            "Leave the light alone",
+            "Don't keep the light on",
+            "Keep an eye on the light",
+            "Leave the light on in the kitchen",
+            "Keep the light on until I sleep",
+        ] {
+            assert_eq!(plan(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn the_first_wait_begins_when_the_answer_has_been_spoken() {
+        // Mimir talks from 0.2 to 0.7 seconds after the request
+        let asked = Instant::now();
+        let from = once_it_is_said(asked, Duration::from_secs(30), || (200..700).contains(&asked.elapsed().as_millis()));
+        let after = (from - asked).as_millis();
+        assert!((690..900).contains(&after), "{after} ms");
+        // nothing is spoken: the time runs from the request, and a short one is not held up
+        let asked = Instant::now();
+        assert_eq!(once_it_is_said(asked, Duration::from_millis(300), || false), asked);
+        assert!(asked.elapsed() < Duration::from_millis(360), "{:?}", asked.elapsed());
+    }
+
+    #[test]
     fn says_what_will_happen() {
         assert_eq!(
             describe("tube light", Some(true), &[(5, false)]),
@@ -1198,9 +1742,11 @@ mod tests {
     static LAMP_OFFLINE: VoiceDevice = VoiceDevice { entity_id: "switch.test_offline", name: "test lamp", aliases: &[] };
     static LAMP_DOWN: VoiceDevice = VoiceDevice { entity_id: "switch.test_down", name: "test lamp", aliases: &[] };
     static LAMP_REPLACED: VoiceDevice = VoiceDevice { entity_id: "switch.test_replaced", name: "test lamp", aliases: &[] };
+    static LAMP_SPOKEN: VoiceDevice = VoiceDevice { entity_id: "switch.test_spoken", name: "test lamp", aliases: &[] };
 
     #[test]
     fn mimir_switches_the_tube_light_now_and_later_without_a_timer() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (url, server) = fake_ha("off", 3000);
         let ha = HaClient::new(url, "test-token".into());
         let mut brain = crate::brain::MimirBrain::new("INVALID_CLOUD_KEY".into(), ha);
@@ -1232,15 +1778,75 @@ mod tests {
         assert_eq!(
             calls(&seen),
             vec![
+                LET_GO.to_string(),
                 format!("turn_on {TUBE}"),
                 format!("turn_off {TUBE}"),
+                LET_GO.to_string(), // "turn it off in 1 second": on until then
                 format!("turn_off {TUBE}"),
                 format!("turn_off {TUBE}"),
+                LET_GO.to_string(),
                 format!("turn_on {TUBE}"),
             ],
             "the 'on after 1 second' was replaced by the newer request: {seen:?}"
         );
         assert!(brain.timer_mgr.lock().unwrap().list_timers().is_empty(), "never a timer");
+    }
+
+    /// 23 Dec, 7:52 PM: the light had just gone off, "Give me another 40 seconds" was only answered with "it's back on",
+    /// and "it never turned on" with an apology.
+    #[test]
+    fn more_light_right_after_it_went_off() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (url, server) = fake_ha("off", 2600);
+        let mut brain = crate::brain::MimirBrain::new("INVALID_CLOUD_KEY".into(), HaClient::new(url, "test-token".into()));
+        brain.ask("Turn on the tube light for 1 second.").expect("ask failed");
+        std::thread::sleep(Duration::from_millis(1500));
+        let reply = brain.ask("Give me another 1 second.").expect("ask failed");
+        assert_eq!((brain.last_backend.as_str(), reply.as_str()), ("local-ha", "Tube light's on, and after 1 second it'll be off, as you asked, lad."));
+        // it did not come on, whatever Home Assistant said
+        let reply = brain.ask("Lights are still off, man. What are you doing?").expect("ask failed");
+        assert_eq!(brain.last_backend, "local-ha", "{reply}");
+        assert!(reply.contains("Once more, then. Tube light's on"), "{reply}");
+        let seen = server.join().unwrap();
+        let did = calls(&seen).into_iter().filter(|c| c != LET_GO).collect::<Vec<_>>();
+        let (on, off) = (format!("turn_on {TUBE}"), format!("turn_off {TUBE}"));
+        // on, off a second later; on again; on once more, and off after that second
+        assert_eq!(did, vec![on.clone(), off.clone(), on.clone(), on, off], "{seen:?}");
+        assert!(brain.timer_mgr.lock().unwrap().list_timers().is_empty(), "never a timer");
+    }
+
+    /// 22 Dec, 7:42 PM, "Turn on the lights for about 30 seconds": the user heard "after 30 seconds it'll be off" and
+    /// had 23 left, since the time ran while Mimir was still talking.
+    #[test]
+    fn the_time_runs_from_the_end_of_the_answer() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (url, server) = fake_ha("off", 2000);
+        let ha = HaClient::new(url, "test-token".into());
+        let asked = Instant::now();
+        run_device_plan(&ha, DevicePlan { device: &LAMP_SPOKEN, steps: vec![(0, true), (1, false)], then: None });
+        let speaking = crate::audio::SpeakingGuard::start();
+        std::thread::sleep(Duration::from_millis(700));
+        drop(speaking);
+        let seen = server.join().unwrap();
+        assert_eq!(calls(&seen), vec!["turn_on switch.test_spoken", "turn_off switch.test_spoken"], "{seen:?}");
+        // off 0.7 + 1 seconds after the request; the stand-in stops 2 seconds after the last call
+        let took = asked.elapsed().as_millis();
+        assert!((3680..4300).contains(&took), "{took} ms");
+    }
+
+    /// "Turn on the light for 30 seconds", then Page Down or the chat model switches it: the light stays as it is then.
+    #[test]
+    fn a_newer_command_by_another_way_drops_the_waiting_step() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (url, server) = fake_ha("on", 1800);
+        let ha = HaClient::new(url, "test-token".into());
+        for newer in [TUBE, TUBELIGHT_CLOUD_ENTITY] {
+            run_device_plan(&ha, DevicePlan { device: &VOICE_DEVICES[0], steps: vec![(0, true), (1, false)], then: None });
+            call_service_with_fallback(&ha, "switch", "turn_on", newer, None);
+        }
+        let seen = server.join().unwrap();
+        assert!(!calls(&seen).iter().any(|c| c.starts_with("turn_off")), "{seen:?}");
+        assert_eq!(calls(&seen).len(), 8, "four times on, each time taken from the door: {seen:?}");
     }
 
     #[test]
@@ -1271,6 +1877,7 @@ mod tests {
 
     #[test]
     fn a_newer_request_drops_the_waiting_step() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (url, server) = fake_ha("off", 2500);
         let ha = HaClient::new(url, "test-token".into());
         let (first, _) =
@@ -1291,11 +1898,12 @@ mod tests {
 
     #[test]
     fn local_tubelight_falls_back_to_cloud_when_unavailable() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut buf = Vec::new();
@@ -1344,7 +1952,46 @@ mod tests {
             run_device_plan(&ha, DevicePlan { device: &VOICE_DEVICES[0], steps: vec![(0, true)], then: None });
         assert!(done, "{reply}");
         let seen = handle.join().unwrap();
-        assert_eq!(calls(&seen), vec![format!("turn_on {}", TUBELIGHT_CLOUD_ENTITY)], "{seen:?}");
+        assert_eq!(calls(&seen), vec![LET_GO.to_string(), format!("turn_on {}", TUBELIGHT_CLOUD_ENTITY)], "{seen:?}");
+    }
+
+    /// With the real door rule in the real Home Assistant: the tube light is made the door's, with its off timer
+    /// running, then Mimir is asked for it. It must still be on when that timer would have switched it off. Nothing is
+    /// to be seen while it passes; it only runs when the light is on already.
+    /// `cargo test live_light_taken_from_the_door -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_light_taken_from_the_door() {
+        const MARK: &str = "input_boolean.light_turned_on_by_door";
+        const TIMER: &str = "timer.door_light_off_timer";
+        let env = std::fs::read_to_string(crate::personal::base().join(".env")).unwrap_or_default();
+        let get = |k: &str| {
+            env.lines()
+                .map(|l| l.trim_start_matches('\u{feff}').trim())
+                .find_map(|l| l.strip_prefix(k).and_then(|r| r.trim_start().strip_prefix('=')))
+                .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+                .unwrap_or_default()
+        };
+        let ha = HaClient::new(get("HA_URL"), get("HA_TOKEN"));
+        let state = |e: &str| ha.get_state(e).unwrap_or_default();
+        assert_eq!((state(TUBE).as_str(), state(MARK).as_str(), state(TIMER).as_str()), ("on", "off", "idle"), "not now");
+        ha.call_service("input_boolean", "turn_on", MARK, None);
+        ha.call_service("timer", "start", TIMER, None);
+        std::thread::sleep(Duration::from_secs(4));
+        println!("before: light {}, the door's {}, timer {}", state(TUBE), state(MARK), state(TIMER));
+        assert_eq!((state(MARK).as_str(), state(TIMER).as_str()), ("on", "active"));
+        let mut brain = crate::brain::MimirBrain::new("INVALID_CLOUD_KEY".into(), ha.clone());
+        println!("Mimir: {}", brain.ask("Keep the light on.").expect("ask failed"));
+        std::thread::sleep(Duration::from_millis(700));
+        println!("after: light {}, the door's {}, timer {}", state(TUBE), state(MARK), state(TIMER));
+        let let_go = (state(MARK), state(TIMER));
+        std::thread::sleep(Duration::from_secs(20));
+        let still_on = state(TUBE);
+        println!("20 seconds later: light {}", still_on);
+        if still_on != "on" {
+            ha.call_service("switch", "turn_on", TUBE, None);
+        }
+        assert_eq!((let_go.0.as_str(), let_go.1.as_str(), still_on.as_str()), ("off", "idle", "on"));
     }
 
     /// Reads the real tube light's state from the real Home Assistant (no switching).

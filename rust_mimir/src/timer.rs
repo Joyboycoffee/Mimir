@@ -45,6 +45,8 @@ pub struct TimerManager {
     next_id: u64,
     pub timers: Vec<Timer>,
     store_path: Option<PathBuf>,
+    /// When one was up last
+    rang: Option<Instant>,
 }
 
 impl TimerManager {
@@ -53,6 +55,7 @@ impl TimerManager {
             next_id: 1,
             timers: Vec::new(),
             store_path: None,
+            rang: None,
         }
     }
 
@@ -61,6 +64,7 @@ impl TimerManager {
             next_id: 1,
             timers: Vec::new(),
             store_path: Some(path.clone()),
+            rang: None,
         };
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(parsed) = serde_json::from_str::<PersistedTimers>(&raw) {
@@ -196,6 +200,31 @@ impl TimerManager {
             format!("Reminder set for {}: {}.", target_str, clean_label)
         };
         (timer, confirmation)
+    }
+
+    /// The countdown that was set last: its number and when.
+    pub fn newest(&self) -> Option<(u64, Instant)> {
+        let t = self.timers.iter().filter(|t| !t.repeat_daily).max_by_key(|t| t.id)?;
+        Some((t.id, t.target_instant.checked_sub(Duration::from_secs(t.duration_secs)).unwrap_or_else(Instant::now)))
+    }
+
+    /// Lets a timer run `secs` longer: how many seconds it has left then, and its label.
+    pub fn extend(&mut self, id: u64, secs: u64) -> Option<(u64, String)> {
+        let t = self.timers.iter_mut().find(|t| t.id == id)?;
+        let own_name = t.label == format_duration_friendly(t.duration_secs);
+        t.duration_secs = (t.duration_secs + secs).min(366 * 86400);
+        t.target_instant += Duration::from_secs(secs);
+        t.target_unix_secs += secs as i64;
+        let ist_secs = (t.target_unix_secs + 19800).rem_euclid(86400) as u32;
+        t.target_time_str = format_clock_12h(ist_secs / 3600, (ist_secs % 3600) / 60);
+        // "5 minutes" is called after its length
+        if own_name {
+            t.label = format_duration_friendly(t.duration_secs);
+        }
+        let left = t.target_instant.saturating_duration_since(Instant::now()).as_secs_f32().round() as u64;
+        let label = t.label.clone();
+        self.save();
+        Some((left, label))
     }
 
     pub fn cancel_timer(&mut self, query: &str) -> (bool, String) {
@@ -378,9 +407,14 @@ impl TimerManager {
             }
         }
         if changed {
+            self.rang = Some(now);
             self.save();
         }
         expired
+    }
+
+    pub fn rang(&self) -> Option<Instant> {
+        self.rang
     }
 }
 
@@ -489,7 +523,7 @@ pub fn parse_clock_time_hh_mm(text: &str) -> Option<(u32, u32)> {
 
 /// Parses common speech patterns for timers, clock-time reminders, and daily recurring reminders.
 pub fn parse_timer_intent(text: &str) -> Option<TimerIntent> {
-    let lower: String = text
+    let lower: String = crate::home::plain_lengths(text)
         .to_ascii_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() || c == ':' { c } else { ' ' })
@@ -559,7 +593,7 @@ pub fn parse_timer_intent(text: &str) -> Option<TimerIntent> {
         const TIME_WORDS: &[&str] = &[
             "in", "after", "for", "set", "start", "put", "and", "half", "a", "an", "quarter", "of", "the", "please",
             "me", "just", "now", "okay", "ok", "minute", "minutes", "min", "mins", "second", "seconds", "sec", "secs",
-            "hour", "hours", "hr", "hrs", "wake", "up", "ping", "buzz", "call", "go", "off", "ring", "beep",
+            "hour", "hours", "hr", "hrs", "another", "more", "wake", "up", "ping", "buzz", "call", "go", "off", "ring", "beep",
         ];
         let other = norm.split(' ').filter(|w| !TIME_WORDS.contains(w) && word_to_num(w).is_none()).count();
         if other > 0 {
@@ -584,7 +618,7 @@ pub fn parse_timer_intent(text: &str) -> Option<TimerIntent> {
     }
 
     // Fallback: parse relative countdown duration
-    let duration_secs = extract_duration_seconds(&norm)?;
+    let duration_secs = crate::home::first_length(&norm)?;
     if duration_secs == 0 {
         return None;
     }
@@ -673,58 +707,6 @@ fn word_to_num(w: &str) -> Option<u64> {
     }
 }
 
-pub fn extract_duration_seconds(text: &str) -> Option<u64> {
-    let lower = text.to_ascii_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-
-    // Check special phrases
-    if lower.contains("half an hour") || lower.contains("half hour") {
-        return Some(1800);
-    }
-    if lower.contains("an hour") || lower.contains("one hour") {
-        return Some(3600);
-    }
-
-    let mut total_secs: u64 = 0;
-    let mut found = false;
-
-    for i in 0..words.len() {
-        let w = words[i];
-        let mult = if w.starts_with("sec") {
-            Some(1)
-        } else if w.starts_with("min") {
-            Some(60)
-        } else if w.starts_with("hour") || w.starts_with("hr") {
-            Some(3600)
-        } else {
-            None
-        };
-
-        if let Some(m) = mult {
-            // Check previous word for number
-            if i > 0 {
-                let prev = words[i - 1];
-                if let Some(num) = word_to_num(prev) {
-                    total_secs += num * m;
-                    found = true;
-                } else if prev == "half" && i >= 2 {
-                    // e.g. "two and a half minutes"
-                    if let Some(num) = word_to_num(words[i - 2]) {
-                        total_secs += num * m + (m / 2);
-                        found = true;
-                    }
-                }
-            }
-        }
-    }
-
-    if found && total_secs > 0 {
-        Some(total_secs)
-    } else {
-        None
-    }
-}
-
 fn extract_reminder_label(text: &str) -> String {
     // Look for "to <action>" or "about <action>"
     let lower = text.to_ascii_lowercase();
@@ -753,6 +735,22 @@ fn extract_reminder_label(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timer_runs_longer() {
+        let mut m = TimerManager::new();
+        assert!(m.newest().is_none() && m.extend(1, 30).is_none());
+        m.add_timer(300, "", false);
+        let (t, _) = m.add_timer(60, "tea", false);
+        let (id, set) = m.newest().unwrap();
+        assert!(id == t.id && set.elapsed() < Duration::from_secs(1));
+        assert_eq!(m.extend(id, 30), Some((90, "tea".into())));
+        assert_eq!(m.extend(1, 60), Some((360, "6 minutes".into())));
+        assert_eq!(m.timers[1].duration_secs, 90);
+        for (said, secs) in [("set a timer for 1.5 minutes", 90), ("timer for two and a half minutes", 150), ("set a timer for twenty five minutes", 1500)] {
+            assert!(matches!(parse_timer_intent(said), Some(TimerIntent::SetTimer { duration_secs, .. }) if duration_secs == secs), "{}", said);
+        }
+    }
 
     #[test]
     fn a_duration_next_to_another_command_is_not_a_timer() {

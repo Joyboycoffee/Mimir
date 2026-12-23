@@ -55,6 +55,9 @@ const KWS_ALONE_SCORE: f32 = 0.40;
 const KWS_ALONE_WAIT: u32 = 4;
 const KWS_RETRY_SCORE: f32 = 0.50;
 const KWS_RETRY_FRAMES: std::ops::RangeInclusive<u64> = 12..=100;
+/// A call that came to nothing (no request after it, or thrown away with Page Up) is a first try as well, for 15 s
+/// (23 Dec: the next "Hey Mimir" had 0.81 on two frames and did not wake him)
+const KWS_IN_VAIN_FRAMES: u64 = 190;
 pub const RULE_ALONE: &str = "alone";
 pub const RULE_QUIET: &str = "after quiet";
 pub const RULE_RETRY: &str = "second try";
@@ -94,6 +97,8 @@ pub struct Confirm {
     /// A wake-like moment is going on / the frame the last one ended
     in_moment: bool,
     moment_end: Option<u64>,
+    /// The next wake-like moment is a second try up to this frame (see `KWS_IN_VAIN_FRAMES`)
+    in_vain_until: u64,
     /// Off: only the rules that need no context, for comparisons
     pub standard_only: bool,
 }
@@ -190,7 +195,7 @@ impl Confirm {
             }
             if rule.is_none()
                 && prob >= KWS_RETRY_SCORE
-                && self.moment_end.is_some_and(|end| KWS_RETRY_FRAMES.contains(&(self.frame - end)))
+                && (self.frame <= self.in_vain_until || self.moment_end.is_some_and(|end| KWS_RETRY_FRAMES.contains(&(self.frame - end))))
             {
                 rule = Some(RULE_RETRY);
             }
@@ -210,6 +215,7 @@ impl Confirm {
         self.waiting = None;
         self.in_moment = false;
         self.moment_end = None;
+        self.in_vain_until = 0;
         Some((rule, peak))
     }
 }
@@ -429,6 +435,14 @@ impl NeuralWakeSpotter {
         self.near_frames.clear();
         self.silent_run = 0;
         self.rested.clear();
+    }
+
+    /// He was called and nothing came of it, so he is easier to wake for the next 15 s. Not after a wake by this very
+    /// rule, or one false wake in a film would bring on the next.
+    pub fn called_in_vain(&mut self, rule: &str) {
+        if rule != RULE_RETRY {
+            self.confirm.in_vain_until = self.confirm.frame + KWS_IN_VAIN_FRAMES;
+        }
     }
 
     /// Peak score of the last wake-like moment (score >= 0.5) that ended without firing, with its frame scores
@@ -822,5 +836,30 @@ mod tests {
         }
         println!("{:?}", rules);
         assert!(rules.contains_key(RULE_ALONE) && rules.contains_key(RULE_QUIET) && rules.contains_key(RULE_RETRY));
+    }
+
+    /// 0.81 on two frames, with the room as loud before it: no wake, but one when the call before it came to nothing.
+    #[test]
+    fn the_call_after_one_that_came_to_nothing() {
+        let fires = |in_vain: u64, quiet: usize| {
+            let mut c = Confirm { in_vain_until: in_vain, ..Confirm::default() };
+            let mut rules = Vec::new();
+            for p in std::iter::repeat(0.02).take(quiet).chain([0.3, 0.81, 0.81, 0.2]).chain(std::iter::repeat(0.02).take(30)).chain([0.4, 0.6, 0.2]) {
+                c.push_level(-30.0);
+                rules.extend(c.step(p, 0.86).map(|(rule, _)| rule));
+            }
+            rules
+        };
+        assert_eq!(fires(0, 40), [RULE_RETRY], "only the second of the two moments");
+        // once: the frames after the wake are his to listen to, and the next moment is a first try again
+        assert_eq!(fires(190, 40), [RULE_RETRY]);
+        let first = |in_vain: u64, quiet: usize| {
+            let mut c = Confirm { in_vain_until: in_vain, ..Confirm::default() };
+            std::iter::repeat(0.02).take(quiet).chain([0.3, 0.81, 0.81, 0.2]).any(|p| {
+                c.push_level(-30.0);
+                c.step(p, 0.86).is_some()
+            })
+        };
+        assert!(first(190, 40) && !first(0, 40) && !first(190, 200));
     }
 }

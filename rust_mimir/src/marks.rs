@@ -309,6 +309,11 @@ const WM_MARKS_CLOSE: u32 = WM_APP + 51;
 /// The newest drawing: its number, and its window once it is there.
 static NEWEST: Mutex<(u64, isize)> = Mutex::new((0, 0));
 
+/// The window of the newest drawing, 0 when there is none.
+pub fn window() -> isize {
+    NEWEST.lock().unwrap_or_else(|e| e.into_inner()).1
+}
+
 /// Draws `marks` over the monitor `screen` for `life`, instead of what was drawn before.
 pub fn show(marks: Vec<Mark>, screen: Rect, life: Duration) {
     clear();
@@ -340,7 +345,7 @@ pub fn labels(marks: &[Mark]) -> String {
     marks.iter().filter_map(|m| if let Mark::Place { label, .. } = m { Some(label.as_str()) } else { None }).collect::<Vec<_>>().join(", ")
 }
 
-fn scale_of(screen: Rect) -> f32 {
+pub(crate) fn scale_of(screen: Rect) -> f32 {
     let r = RECT { left: screen.0, top: screen.1, right: screen.2, bottom: screen.3 };
     let (mut dx, mut dy) = (96u32, 96u32);
     let ok = unsafe { GetDpiForMonitor(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dx, &mut dy) } == 0;
