@@ -527,18 +527,18 @@ fn normalize_peak(samples: &[f32]) -> Vec<f32> {
 }
 
 /// Starts the voice server unless it runs. It also runs Mimir's speech-to-text, in the same Python: one
-/// copy of PyTorch and CUDA instead of two, about 2.3 GB less memory (21 Dec). True when it was started here.
-fn ensure_voice_server(base: &Path, voice_port: u16) -> bool {
+/// copy of PyTorch and CUDA instead of two, about 2.3 GB less memory (21 Dec). The process, when it was started here.
+fn ensure_voice_server(base: &Path, voice_port: u16) -> Option<std::process::Child> {
     let health_url = format!("http://127.0.0.1:{}/health", voice_port);
     if ureq::get(&health_url).timeout(Duration::from_millis(500)).call().is_ok() {
         log_line(base, &format!("Mimir neural voice server already running on :{}", voice_port));
-        return false;
+        return None;
     }
     let py_exe = base.join("voice_env\\Scripts\\python.exe");
     let srv_py = base.join("voice_server\\mimir_tts_server.py");
     if !py_exe.exists() || !srv_py.exists() {
         log_line(base, "Mimir voice_env or mimir_tts_server.py not found; using Piper fallback.");
-        return false;
+        return None;
     }
     let log_file = OpenOptions::new()
         .create(true)
@@ -569,13 +569,35 @@ fn ensure_voice_server(base: &Path, voice_port: u16) -> bool {
                     brain::LOCAL_STT_PORT
                 ),
             );
-            true
+            Some(child)
         }
         Err(e) => {
             log_line(base, &format!("Failed starting Mimir voice server: {}", e));
-            false
+            None
         }
     }
+}
+
+/// While his own voice loads after a start. What he says unasked (a timer, the door sensor's battery) waits for it: on
+/// 24 Dec "the door sensor still needs charging" came in the backup voice, before the voice server was even started.
+static VOICE_LOADING: AtomicBool = AtomicBool::new(false);
+/// After that long the backup voice says it: a reminder late is better than none.
+const VOICE_LOAD_MAX: Duration = Duration::from_secs(120);
+
+/// Waits until the voice server answers, which it does only when it is ready to speak. False when it ended or took too long.
+fn wait_for_voice(voice_port: u16, server: &mut std::process::Child, at_most: Duration) -> bool {
+    let health_url = format!("http://127.0.0.1:{}/health", voice_port);
+    let t0 = Instant::now();
+    while t0.elapsed() < at_most {
+        if ureq::get(&health_url).timeout(Duration::from_millis(500)).call().is_ok() {
+            return true;
+        }
+        if !matches!(server.try_wait(), Ok(None)) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
 }
 
 fn shutdown_voice_server(voice_port: u16) {
@@ -678,9 +700,9 @@ fn listen_afresh(kws: &RefCell<NeuralWakeSpotter>) {
     }
 }
 
-/// The next alert, unless the user has just said "Hey Mimir": then it waits until they are done.
-fn next_alert<T>(rx: &std::sync::mpsc::Receiver<T>, called: bool) -> Option<T> {
-    if called {
+/// The next alert, unless it has to wait: the user has just said "Hey Mimir", or Mimir's own voice is still loading.
+fn next_alert<T>(rx: &std::sync::mpsc::Receiver<T>, hold: bool) -> Option<T> {
+    if hold {
         return None;
     }
     rx.try_recv().ok()
@@ -1200,8 +1222,20 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     let base = &shared.base_dir;
     let voice_port = shared.voice_port;
     let base_voice = base.clone();
+    VOICE_LOADING.store(true, Ordering::SeqCst);
     std::thread::spawn(move || {
-        let started = ensure_voice_server(&base_voice, voice_port);
+        let server = ensure_voice_server(&base_voice, voice_port);
+        let started = server.is_some();
+        let base_wait = base_voice.clone();
+        std::thread::spawn(move || {
+            if let Some(mut server) = server {
+                let t0 = Instant::now();
+                let ready = wait_for_voice(voice_port, &mut server, VOICE_LOAD_MAX);
+                let how = if ready { "Mimir's own voice is ready" } else { "Mimir's own voice did not load, so the backup voice speaks" };
+                log_line(&base_wait, &format!("{} ({:.1} s after its start)", how, t0.elapsed().as_secs_f32()));
+            }
+            VOICE_LOADING.store(false, Ordering::SeqCst);
+        });
         ensure_stt_server(&base_voice, started);
     });
 
@@ -1381,6 +1415,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             audio::take_speech_cut();
             // "Hey Mimir" while he talked: that comes first, the alerts wait
             let called = ear::has_call();
+            // Nor does he speak up unasked before his own voice has loaded
+            let hold = called || VOICE_LOADING.load(Ordering::SeqCst);
             let adv_on = shared.advanced_mode.load(Ordering::Relaxed);
             let priv_on = shared.private_mode.load(Ordering::Relaxed);
             brain.advanced_mode_active = adv_on;
@@ -1413,8 +1449,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 }
                 // The microphone is off, the clock is not: a timer or a reminder still rings. Nobody can answer, so
                 // nothing is asked.
-                let rung = shared.timer_mgr.lock().unwrap().poll_expired();
-                let due_events = brain.calendar_mgr.lock().unwrap().poll_due_events();
+                let rung = if hold { Vec::new() } else { shared.timer_mgr.lock().unwrap().poll_expired() };
+                let due_events = if hold { Vec::new() } else { brain.calendar_mgr.lock().unwrap().poll_due_events() };
                 let due = rung.iter().map(timer_alert).map(|(phone, words)| (Some(phone), words)).chain(due_events.iter().map(|e| {
                     (e.notify_phone.then(|| format!("Schedule: {}", e.title)), format!("Scheduled reminder on your calendar: {}.", e.title))
                 }));
@@ -1462,7 +1498,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             // 1. Check expired timers / recurring alarms & push phone notifications
-            let expired_timers = if called { Vec::new() } else { shared.timer_mgr.lock().unwrap().poll_expired() };
+            let expired_timers = if hold { Vec::new() } else { shared.timer_mgr.lock().unwrap().poll_expired() };
             for timer in expired_timers {
                 log_line(base, &format!("Timer '{}' ({}s) EXPIRED!", timer.label, timer.duration_secs));
                 let (phone_title, words) = timer_alert(&timer);
@@ -1508,7 +1544,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             // 1b. Check due calendar events & alert PC + phone automatically
-            let due_events = if called { Vec::new() } else { brain.calendar_mgr.lock().unwrap().poll_due_events() };
+            let due_events = if hold { Vec::new() } else { brain.calendar_mgr.lock().unwrap().poll_due_events() };
             for ev in due_events {
                 log_line(base, &format!("Calendar event DUE: '{}'", ev.title));
                 if ev.notify_phone {
@@ -1531,7 +1567,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             // 1c. Proactive phone battery alerts (< 30% low battery & premature unplug alerts)
-            while let Some((bat_msg, is_unplug)) = next_alert(&bat_rx, called) {
+            while let Some((bat_msg, is_unplug)) = next_alert(&bat_rx, hold) {
                 log_line(base, &format!("Phone battery alert (unplug={}): {}", is_unplug, bat_msg));
                 if !is_unplug {
                     let _ = std::thread::spawn(|| {
@@ -1549,7 +1585,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
 
             // 1d. Door sensor battery low (the phone gets its own push from Home Assistant)
-            while let Some(door_msg) = next_alert(&door_rx, called) {
+            while let Some(door_msg) = next_alert(&door_rx, hold) {
                 log_line(base, &format!("Door sensor battery alert: {}", door_msg));
                 let _ = play_f32_wasapi(&soft_pip, 44100);
                 update_status("speaking");
@@ -1560,7 +1596,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             // 1d1. What was still under way when the answer was given, and went wrong ("Spotify didn't start that, lad")
-            if let Some(msg) = (!called).then(media::take_later).flatten() {
+            if let Some(msg) = (!hold).then(media::take_later).flatten() {
                 log_line(base, &format!("Said afterwards: {}", msg));
                 update_status("speaking");
                 let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &msg);
@@ -1570,7 +1606,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             // 1d2. Another AI tool on this PC has something to say or to ask (mcp.rs)
-            while let Some(job) = next_alert(&mcp_rx, called) {
+            while let Some(job) = next_alert(&mcp_rx, hold) {
                 log_line(base, &format!("Another tool {}: {}", if job.is_question { "asks" } else { "says" }, job.text));
                 let answer = if job.is_question && priv_on {
                     Err("Mimir is in private mode, so his answers stay on this PC.".to_string())
@@ -1608,7 +1644,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             // Mimir can ask if the user is okay or start a natural conversation on his own.
             if !adv_on
                 && !muted_now
-                && !called
+                && !hold
                 && !one_shot_while_muted
                 && !shared.manual_trigger.load(Ordering::Relaxed)
                 && idle_watch.ready_to_probe(Instant::now(), brain.last_interaction_at(), last_tts_end)
@@ -3106,6 +3142,38 @@ mod tests {
     use super::*;
 
     static VOSK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The voice server answers a moment after its start: that long an alert waits, and no longer than it has to.
+    #[test]
+    fn alerts_wait_for_his_own_voice() {
+        use std::io::{Read, Write};
+        let run = |cmd: &str| Command::new("cmd").args(["/c", cmd]).stdout(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut server = run("ping -n 20 127.0.0.1");
+        assert!(!wait_for_voice(port, &mut server, Duration::from_millis(700)), "nobody answers yet");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            // the first caller may have given up already
+            for mut c in l.incoming().flatten() {
+                let _ = c.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = c.read(&mut [0u8; 1024]);
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        assert!(wait_for_voice(port, &mut server, Duration::from_secs(20)), "ready");
+        let _ = server.kill();
+        // a server that broke off is not waited for
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let t0 = Instant::now();
+        assert!(!wait_for_voice(port, &mut run("exit 1"), Duration::from_secs(60)));
+        assert!(t0.elapsed() < Duration::from_secs(20));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send("The door sensor still needs charging, lad.").unwrap();
+        assert_eq!(next_alert(&rx, true), None);
+        assert!(next_alert(&rx, false).is_some(), "said when the voice is there");
+    }
 
     /// What the offline model (the fallback while Groq is at its limit) makes of common commands, read
     /// by the local Piper voice. Prints only; no network, nothing pressed.
