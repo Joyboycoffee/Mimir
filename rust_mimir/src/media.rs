@@ -260,6 +260,53 @@ fn choose(all: &[Seen], kind: Option<Kind>) -> Option<usize> {
         .or_else(|| (!all.is_empty()).then_some(0))
 }
 
+/// "The song which is playing on YouTube right now, can you play it on Spotify?", "play this song on Spotify": the song of the
+/// video that runs, not a search for these words (24 Dec: he resumed Spotify). What he hears after it may be the song itself.
+pub fn same_on_spotify(text: &str) -> bool {
+    let w: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let Some(at) = w.windows(2).position(|p| matches!(p[0].as_str(), "on" | "in") && p[1] == "spotify") else { return false };
+    let said = format!(" {} ", w[..at].join(" "));
+    let has = |list: &[&str]| list.iter().any(|p| said.contains(&format!(" {} ", p)));
+    if !has(&["play", "put", "start", "open", "find", "resume", "continue"]) || has(&["dont", "don t", "pause", "stop", "why", "did"]) {
+        return false;
+    }
+    let end = said.trim_end_matches(" now ").trim_end_matches(" right").trim_end_matches(" instead").trim();
+    let points = ["it", "this", "that", "this one", "that one", "same", "same one", "same song", "same thing", "this song", "that song", "this track", "this music"]
+        .iter()
+        .any(|p| end.ends_with(&format!(" {}", p)));
+    let from_video = has(&[
+        "playing on youtube", "playing in youtube", "playing on brave", "playing in brave", "playing on the browser", "playing in the browser", "from youtube",
+        "running on youtube", "in this video", "in the video", "of this video", "from this video",
+    ]);
+    let song = has(&["song", "track", "music", "one", "it", "that", "this"]);
+    (from_video && song && (points || end.ends_with("youtube") || end.ends_with("video") || end.ends_with("brave") || end.ends_with("browser")))
+        || ["this song", "that song", "same song", "this track", "this music"].iter().any(|p| end.ends_with(p))
+}
+
+/// What to look for in Spotify, from a video's title and its channel: "Someone - Song (Official Video) | Label" is
+/// "Song by Someone".
+pub fn song_of_video(title: &str, channel: &str) -> Option<String> {
+    let cut = |t: &str, at: &[&str]| -> String {
+        let low = t.to_ascii_lowercase();
+        let end = at.iter().filter_map(|p| low.find(p)).filter(|i| *i > 0).min().unwrap_or(t.len());
+        t[..end].trim().trim_matches(['"', '\'', '\u{201c}', '\u{201d}']).trim().to_string()
+    };
+    const NOISE: &[&str] = &[" (", " [", " | ", " ft.", " ft ", " feat", " official", " lyric", " full video", " #"];
+    // "- YouTube" is the browser's
+    let title = title.trim().trim_end_matches(" - YouTube").trim();
+    let artist = channel.trim();
+    let artist = artist.trim_end_matches(" - Topic").trim_end_matches("VEVO").trim();
+    let song = match title.split_once(" - ").or_else(|| title.split_once(" \u{2013} ")) {
+        // the channel says which half is the artist when it is in the second
+        Some((a, b)) if !artist.is_empty() && cut(b, NOISE).eq_ignore_ascii_case(artist) => format!("{} by {}", cut(a, NOISE), artist),
+        Some((a, b)) => format!("{} by {}", cut(b, NOISE), cut(a, &[" ft.", " feat", " (", " [", " x ", " & ", ", "])),
+        None if channel.contains(" - Topic") || channel.ends_with("VEVO") => format!("{} by {}", cut(title, NOISE), artist),
+        None => cut(title, NOISE),
+    };
+    let named = song.split(" by ").next().is_some_and(|t| !t.trim().is_empty());
+    (named && !song.trim_end().ends_with(" by")).then(|| song.trim().to_string())
+}
+
 /// Messages for a moment when nobody talks: what was still under way when the answer was given ("Spotify won't play").
 static LATER: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
 
@@ -275,7 +322,7 @@ pub fn take_later() -> Option<String> {
     l.pop().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).map(|(_, t)| t)
 }
 
-pub use live::{is_playing, run, spotify_play, spotify_state};
+pub use live::{is_playing, run, spotify_play, spotify_state, video_track};
 
 /// Whether something may be playing, for the thread that listens: it waits 0.3 s at most, and "maybe" is a yes.
 pub fn may_be_playing() -> bool {
@@ -309,6 +356,10 @@ mod live {
     }
 
     pub fn spotify_play() -> Option<Outcome> {
+        None
+    }
+
+    pub fn video_track() -> Option<(String, String)> {
         None
     }
 }
@@ -541,6 +592,18 @@ mod real {
         )
         .flatten()
     }
+
+    /// Title and channel of the video in the browser: the one that plays, else the one that was paused last.
+    pub fn video_track() -> Option<(String, String)> {
+        with_players(
+            |app| !fits(app, Some(Kind::Music)),
+            |all| {
+                let seen: Vec<Seen> = all.iter().map(|(_, s)| s.clone()).collect();
+                choose(&seen, None).map(|i| track(&all[i].0)).filter(|(t, _)| !t.trim().is_empty())
+            },
+        )
+        .flatten()
+    }
 }
 
 #[cfg(test)]
@@ -549,6 +612,42 @@ mod tests {
 
     fn cmd(s: &str) -> Option<Cmd> {
         parse(s).map(|(c, _)| c)
+    }
+
+    #[test]
+    fn the_song_of_the_video() {
+        for s in [
+            "The song which is playing on YouTube right now, can you play it on Spotify? Say you walk down the street and show me your hands.",
+            "Play this song on Spotify.", "Can you play the song that's playing on YouTube on Spotify?", "play the same song on Spotify",
+            "The music in this video, put it on Spotify.",
+        ] {
+            assert!(same_on_spotify(s), "{s}");
+        }
+        for s in [
+            "Play starboy on Spotify.", "Resume playing on Spotify.", "Can you play some resume some music on Spotify?", "Pause YouTube and play believer on Spotify.",
+            "open youtube and play music on Spotify", "Play some music on Spotify.", "What song is playing on Spotify?", "Play it.", "Open Spotify.",
+            "play that girl on Spotify", "Next song on Spotify.", "Pause this song on Spotify.", "Did you play this song on Spotify?",
+        ] {
+            assert!(!same_on_spotify(s), "{s}");
+        }
+        for (t, c, want) in [
+            ("The Weeknd - Blinding Lights (Official Video)", "TheWeekndVEVO", "Blinding Lights by The Weeknd"),
+            ("Blinding Lights", "The Weeknd - Topic", "Blinding Lights by The Weeknd"),
+            ("Lost in Time - Talha Anjum", "Talha Anjum", "Lost in Time by Talha Anjum"),
+            ("Someone feat. Another - A Song [Official Audio] | A Label", "A Label", "A Song by Someone"),
+            ("Believer lyrics", "Some Channel", "Believer"),
+        ] {
+            assert_eq!(song_of_video(t, c).as_deref(), Some(want), "{t}");
+        }
+        assert_eq!(song_of_video("  ", "x"), None);
+    }
+
+    /// What the video in the browser is, and what he would look for; plays nothing.
+    #[test]
+    #[ignore]
+    fn live_video_track() {
+        let seen = super::real::video_track();
+        println!("{:?} -> {:?}", seen, seen.as_ref().and_then(|(t, c)| song_of_video(t, c)));
     }
 
     #[test]

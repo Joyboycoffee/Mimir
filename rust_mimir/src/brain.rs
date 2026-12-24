@@ -1204,6 +1204,8 @@ pub struct MimirBrain {
     pub ha: HaClient,
     history: Vec<Value>,
     last_turn: Instant,
+    /// When he last asked for music without a title ("I wanna hear some music"): what kind comes a turn or two later
+    wants_music: Option<Instant>,
     pub pending_goodnight: bool,
     /// The next words may be a song or a film: commands run, but nothing goes to the chat (see `NOT_FOR_ME`)
     pub maybe_not_for_me: bool,
@@ -1278,6 +1280,7 @@ impl MimirBrain {
             ha,
             history: Vec::new(),
             last_turn: Instant::now() - Duration::from_secs(300),
+            wants_music: None,
             pending_goodnight: false,
             maybe_not_for_me: false,
             pending_advanced_mode: None,
@@ -2335,6 +2338,9 @@ impl MimirBrain {
         if name == "nectar_link" {
             let act = args["action"].as_str().unwrap_or("read_notifications");
             let app = args["app_filter"].as_str();
+            if act == "read_clipboard" && !["clipboard", "copied", "copy", "paste"].iter().any(|w| u_low.contains(w)) {
+                return json!({"ok": false, "error": "Blocked: current message is not about the clipboard. Just answer it."});
+            }
             if matches!(act.to_ascii_lowercase().as_str(), "open_phone_app" | "open_app_on_phone") {
                 let has_verb = u_low.contains(" open ") || u_low.contains(" launch ") || u_low.contains(" start ") || u_low.contains(" mirror ");
                 let has_target = app.map_or(false, |a| !a.trim().is_empty() && u_low.contains(&a.to_ascii_lowercase()))
@@ -2385,7 +2391,9 @@ impl MimirBrain {
             {
                 return json!({"ok": false, "error": "Blocked: current message did not ask for a restore point."});
             }
-            if matches!(act, "open_app" | "open_url" | "spotify_play" | "youtube_play")
+            // "Something heavy and sad" after "I wanna hear some music" (24 Dec: blocked, and he said "let me spin that")
+            let music = matches!(act, "spotify_play" | "youtube_play") && self.wants_music.is_some_and(|t| t.elapsed() < Duration::from_secs(300));
+            if !music && matches!(act, "open_app" | "open_url" | "spotify_play" | "youtube_play")
                 && !(u_low.contains("open") || u_low.contains("launch") || u_low.contains("start") || u_low.contains("play") || u_low.contains("search") || u_low.contains("resume") || u_low.contains("watch") || u_low.contains("put on") || u_low.contains("listen"))
             {
                 return json!({"ok": false, "error": "Blocked: current message did not ask to open or play anything."});
@@ -2869,6 +2877,21 @@ impl MimirBrain {
             let reading = self.ha.get_state(crate::battery::SENSOR).ok();
             let reply = crate::battery::handle(ask, reading.as_deref());
             self.last_backend = "local-battery".into();
+            self.last_reply_sensitive = false;
+            self.pending_silent_tts = false;
+            self.record_turn(user_text, &reply, false);
+            return Ok(reply);
+        }
+        if asks_for_music(request) {
+            self.wants_music = Some(Instant::now());
+        }
+        let local = if crate::media::same_on_spotify(request) {
+            Some(("local-spotify", video_song_on_spotify()))
+        } else {
+            crate::nectar::about_battery_alert(request).map(|r| ("local-battery", r))
+        };
+        if let Some((backend, reply)) = local {
+            self.last_backend = backend.into();
             self.last_reply_sensitive = false;
             self.pending_silent_tts = false;
             self.record_turn(user_text, &reply, false);
@@ -3796,6 +3819,33 @@ fn bare_words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// "I wanna hear some music", "where is my music?": music, and he has not said which yet.
+fn asks_for_music(text: &str) -> bool {
+    let w = bare_words(text);
+    let has = |list: &[&str]| w.iter().any(|x| list.contains(&x.as_str()));
+    has(&["music", "song", "songs", "playlist", "playlists", "tunes"])
+        && has(&["want", "wanna", "hear", "listen", "play", "need", "give", "where", "wheres", "put", "recommend", "suggest"])
+        && !has(&["dont", "stop", "pause", "off", "mute", "quieter", "without"])
+}
+
+/// The song of the video in the browser, on Spotify; the video stops, or both would play.
+fn video_song_on_spotify() -> String {
+    let Some((title, channel)) = crate::media::video_track() else {
+        return "I don't see a video playing, lad. Tell me the song's name and I'll play it.".into();
+    };
+    let Some(song) = crate::media::song_of_video(&title, &channel) else {
+        return "I can't make out the song from the video's title, lad. Tell me its name and I'll play it.".into();
+    };
+    crate::log(&format!("Video \"{}\" of \"{}\" -> \"{}\" on Spotify", title, channel, song));
+    crate::media::run(crate::media::Cmd::Pause, Some(crate::media::Kind::Video));
+    let res = crate::pc::execute_pc_action("spotify_play", Some(&song), None);
+    if res["ok"].as_bool() == Some(true) {
+        format!("Playing {} on Spotify, and I've paused the video.", song)
+    } else {
+        "Spotify didn't take that, lad.".into()
+    }
+}
+
 /// The request without "can you please", and without the misheard "Hey Mimir" that comes out as "I'm going to".
 fn order_words(user_text: &str) -> Vec<String> {
     let mut w = bare_words(user_text);
@@ -4026,6 +4076,16 @@ fn is_emoji(c: char) -> bool {
 #[cfg(test)]
 mod press_confirm_tests {
     use super::*;
+
+    #[test]
+    fn music_that_has_no_name_yet() {
+        for s in ["So, I wanna hear some music, man. So, what kind of playlist you are going to", "It's been a sec. So, where is my music?", "Play some songs."] {
+            assert!(asks_for_music(s), "{s}");
+        }
+        for s in ["Yeah, something heavy and sad, you know.", "Stop the music.", "I don't want music", "Turn on the light.", "That song was good."] {
+            assert!(!asks_for_music(s), "{s}");
+        }
+    }
 
     #[test]
     fn a_claimed_pc_action_with_no_tool_is_caught() {

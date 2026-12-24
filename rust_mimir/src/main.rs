@@ -1337,7 +1337,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             std::thread::sleep(Duration::from_secs(1));
         }
         while !stop_shared.stop.load(Ordering::Relaxed) {
-            if let Some((pct, state, _charger)) = nectar::live_phone_battery() {
+            if let Some((pct, state, _charger)) = nectar::live_phone_battery().filter(|_| !nectar::battery_alerts_off()) {
                 let now_s = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1577,6 +1577,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 let _ = play_f32_wasapi(&soft_pip, 44100);
                 update_status("speaking");
                 let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &bat_msg);
+                nectar::battery_alert_said();
                 drain_mic(&mic.rx, Duration::from_millis(240));
                 last_tts_end = Instant::now();
                 update_status(standby_label());

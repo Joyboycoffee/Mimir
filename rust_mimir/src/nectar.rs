@@ -712,6 +712,64 @@ fn adb_battery_reading() -> Option<(i64, String, String)> {
 }
 
 /// Live phone battery priority: Wireless/USB ADB (instant mV/% when attached) -> NectarLink battery field (if present) -> Home Assistant Companion sensors over LAN.
+/// When the last phone battery alert was said, and until when there are none as the phone is on its charger, he said.
+static BATTERY_TALK: std::sync::Mutex<(Option<Instant>, Option<Instant>)> = std::sync::Mutex::new((None, None));
+
+pub fn battery_alert_said() {
+    BATTERY_TALK.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(Instant::now());
+}
+
+pub fn battery_alerts_off() -> bool {
+    BATTERY_TALK.lock().unwrap_or_else(|e| e.into_inner()).1.is_some_and(|t| Instant::now() < t)
+}
+
+/// "It is already plugged in", "I do have the charger": the phone, after an alert about it.
+pub fn says_it_charges(text: &str) -> bool {
+    let t = format!(" {} ", text.to_lowercase().replace(['\'', '\u{2019}'], "").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    let has = |list: &[&str]| list.iter().any(|p| t.contains(&format!(" {} ", p)));
+    has(&["plugged in", "plugged it in", "on the charger", "on charge", "on charging", "is charging", "its charging", "have the charger", "put it to charge"])
+        && !has(&["not plugged in", "isnt plugged in", "not charging is", "not on the charger", "unplugged", "laptop", "door", "watch", "will", "later"])
+}
+
+/// "Check again.", with or without more of it.
+pub fn says_check_again(text: &str) -> bool {
+    let w: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let start = w.iter().position(|w| !matches!(w.as_str(), "can" | "you" | "please" | "no" | "just" | "hey" | "mimir" | "okay" | "ok")).unwrap_or(0);
+    let w: Vec<&str> = w[start..].iter().map(String::as_str).collect();
+    let rest = match w[..] {
+        ["check" | "look", "again", ref rest @ ..] | ["check", "it" | "that" | "this", "again", ref rest @ ..] => rest.to_vec(),
+        _ => return false,
+    };
+    rest.iter().all(|w| ["is", "it", "check", "look", "again", "please", "that", "now", "man", "bro", "lad", "mimir", "my", "phone", "battery", "the"].contains(w))
+}
+
+/// What he says about an alert that has just been said. None: it is about something else.
+pub fn about_battery_alert(text: &str) -> Option<String> {
+    let said = BATTERY_TALK.lock().unwrap_or_else(|e| e.into_inner()).0?;
+    if says_check_again(text) && said.elapsed() < Duration::from_secs(300) {
+        return Some(battery_checked_again(live_phone_battery().map(|(pct, state, _)| (pct, state))));
+    }
+    if says_it_charges(text) && said.elapsed() < Duration::from_secs(1800) {
+        BATTERY_TALK.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(Instant::now() + Duration::from_secs(3 * 3600));
+        return Some("Good, lad, then I'll keep quiet about it for three hours. If it doesn't climb, try another cable or charger.".into());
+    }
+    None
+}
+
+fn battery_checked_again(now: Option<(i64, String)>) -> String {
+    match now {
+        Some((pct, state)) => {
+            let charges = state.eq_ignore_ascii_case("charging") || state.eq_ignore_ascii_case("full");
+            format!(
+                "I still get {} percent, {}, lad. Your phone sends that number itself, so when it's off or has no Wi-Fi, it's an old one.",
+                pct,
+                if charges { "charging" } else { "not charging" }
+            )
+        }
+        None => "I can't read your phone's battery right now, lad.".into(),
+    }
+}
+
 pub fn live_phone_battery() -> Option<(i64, String, String)> {
     if let Some(b) = adb_battery_reading() {
         return Some(b);
@@ -1703,7 +1761,9 @@ impl PhoneBatteryMonitor {
         let dropped_enough = self
             .last_low_alert_pct
             .map_or(false, |prev| pct <= prev - 5);
-        let repeat_interval = if pct <= 15 { 600 } else { 1200 };
+        // The same number again is no news, and often an old one: on 24 Dec it said 14 percent four times in half an hour
+        // while the phone was at 1 percent on its charger
+        let repeat_interval = if self.last_low_alert_pct == Some(pct) { 3600 } else if pct <= 15 { 600 } else { 1200 };
 
         if self.last_low_alert_secs.is_none() || dropped_enough || elapsed >= repeat_interval {
             self.last_low_alert_secs = Some(now_secs);
@@ -1818,5 +1878,34 @@ mod tests {
         let (mu2, iu2) = mon.evaluate(24, "not_charging", 520).expect("second unplug <30% varied alert");
         assert!(iu2 && mu2.contains("24"));
         assert_ne!(mu1, mu2);
+    }
+
+    #[test]
+    fn the_same_battery_level_is_no_news() {
+        let mut mon = PhoneBatteryMonitor::new();
+        assert!(mon.evaluate(14, "not_charging", 1000).is_some());
+        for t in [1600, 2200, 2800, 4000] {
+            assert!(mon.evaluate(14, "not_charging", t).is_none(), "{t}");
+        }
+        assert!(mon.evaluate(14, "not_charging", 4700).is_some(), "an hour later");
+        assert!(mon.evaluate(13, "not_charging", 5400).is_some(), "it fell");
+    }
+
+    #[test]
+    fn talk_about_the_battery_alert() {
+        for t in ["No, I do have the charger. It is already plugged in, but it is not increasing from 1%.", "It's charging, man.", "It is on the charger."] {
+            assert!(super::says_it_charges(t), "{t}");
+        }
+        for t in ["It is not plugged in.", "I will put it on charge later", "I unplugged it", "Is the door sensor on the charger?", "Turn on the light."] {
+            assert!(!super::says_it_charges(t), "{t}");
+        }
+        for t in ["Check again, is it? Check again.", "Check again.", "Can you check it again?", "check again please"] {
+            assert!(super::says_check_again(t), "{t}");
+        }
+        for t in ["Check again if the door is open", "check the weather again", "Check my mail.", ""] {
+            assert!(!super::says_check_again(t), "{t}");
+        }
+        assert!(super::battery_checked_again(Some((14, "not_charging".into()))).contains("14 percent, not charging"));
+        assert!(super::about_battery_alert("Check again.").is_none(), "no alert before it");
     }
 }

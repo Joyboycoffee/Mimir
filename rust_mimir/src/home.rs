@@ -562,6 +562,10 @@ fn switch_now(ha: &HaClient, dev: &VoiceDevice, on: bool) -> Result<(), String> 
             "The {}'s switch is offline right now, lad, so I can't turn it {}. It has no power or no Wi-Fi.",
             dev.name, word
         )),
+        Err(_) if ha.refuses_token() => Err(format!(
+            "I couldn't turn the {} {}, lad. Home Assistant doesn't accept my login any more, so I need a new token.",
+            dev.name, word
+        )),
         Err(SwitchFailure::HaDown) => {
             // 9 Dec, 7:50 PM: the server was on but Home Assistant only started at 7:55
             Err(format!(

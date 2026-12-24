@@ -467,8 +467,14 @@ impl HaClient {
                 }
                 json!({"ok": ok, "status": r.status()})
             }
+            Err(ureq::Error::Status(401, _)) => json!({"ok": false, "error": "Home Assistant refuses Mimir's access token, so nothing was switched. It needs a new token."}),
             Err(e) => json!({"ok": false, "error": e.to_string()}),
         }
+    }
+
+    /// Home Assistant is there but does not take the token: it was deleted (24 Dec).
+    pub fn refuses_token(&self) -> bool {
+        self.answers().is_err_and(|e| e.contains("status code 401"))
     }
 
     /// Whether Home Assistant answers and takes the token.

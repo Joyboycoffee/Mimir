@@ -152,7 +152,8 @@ fn pick(rows: &[Row], asked: &str) -> Option<usize> {
         let with_artist = r.by.iter().map(|b| like(asked, &format!("{} {}", plain(&r.title), b)) * 0.97).fold(0.0, f32::max);
         like_title(asked, &r.title).max(like_title(title, &r.title) * 0.95).max(with_artist)
     };
-    best(&alone, kinds).or(first(rows))
+    // "a heavy sad playlist": no title is like that, but a playlist it has to be
+    best(&alone, kinds).or_else(|| rows.iter().position(|r| !song && kinds.contains(&r.kind.as_str()))).or(first(rows))
 }
 
 fn first(rows: &[Row]) -> Option<usize> {
@@ -314,6 +315,7 @@ mod tests {
         assert_eq!(pick(&page, "sad songs"), Some(3));
         assert_eq!(pick(&page, "sad hindi songs"), Some(2));
         assert_eq!(pick(&page, "gym music"), Some(2));
+        assert_eq!(pick(&page, "heavy slow playlist"), Some(2));
         assert_eq!(pick(&page, "sad song"), Some(0));
     }
 
