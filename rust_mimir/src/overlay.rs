@@ -5,17 +5,19 @@
 //! - The words as they are spoken, moving with the voice; a text longer than the pill scrolls along
 //! - "Done" for instant commands that say nothing ("Scroll down"), gone in 2 seconds
 //! - Advanced mode: stays up the whole time Mimir listens without the wake word
+//! - A second, small pill when a timed switch did its work ("3 minutes over"): it comes down from the edge of the
+//!   screen, or from behind the pill above when that is there, and goes back up after a moment
 //!
 //! It has its own thread and window: layered (per-pixel alpha), topmost, click-through, never takes
 //! the focus, drawn in software. The voice thread only stores the new state and posts a message, so
 //! nothing here can delay listening or speaking. Hidden, it runs no timer and uses no CPU.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW,
     GetTextExtentPoint32W, GetTextFaceW, GetTextMetricsW, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode,
@@ -68,20 +70,28 @@ struct State {
     last_note: Option<(String, Instant)>,
 }
 
+fn nothing() -> Mutex<State> {
+    Mutex::new(State {
+        mode: Mode::Hidden,
+        base: Mode::Hidden,
+        seq: 0,
+        since: Instant::now(),
+        expires: None,
+        last_spoken: String::new(),
+        voice: None,
+        last_note: None,
+    })
+}
+
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
-    S.get_or_init(|| {
-        Mutex::new(State {
-            mode: Mode::Hidden,
-            base: Mode::Hidden,
-            seq: 0,
-            since: Instant::now(),
-            expires: None,
-            last_spoken: String::new(),
-            voice: None,
-            last_note: None,
-        })
-    })
+    S.get_or_init(nothing)
+}
+
+/// What the small second pill shows; it knows nothing of the one above.
+fn small_state() -> &'static Mutex<State> {
+    static S: OnceLock<Mutex<State>> = OnceLock::new();
+    S.get_or_init(nothing)
 }
 
 /// The sentence being spoken now
@@ -111,6 +121,7 @@ fn letters(s: &str) -> usize {
 }
 
 static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
+static SMALL_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Loudness of the low, middle and high sounds, 0..1 each
 type Bands = [f32; 3];
 /// The microphone chunk recorded last, per 20 ms, and when it came
@@ -122,7 +133,11 @@ fn mic_silent() {
 const WM_PILL_WAKE: u32 = WM_APP + 41;
 
 fn wake() {
-    let h = PILL_HWND.load(Ordering::Acquire);
+    wake_window(&PILL_HWND);
+}
+
+fn wake_window(window: &AtomicIsize) {
+    let h = window.load(Ordering::Acquire);
     if h != 0 {
         unsafe {
             PostMessageW(h as HWND, WM_PILL_WAKE, 0, 0);
@@ -231,6 +246,19 @@ pub fn note(text: &str) {
         s.last_note = Some((text.to_string(), Instant::now()));
     }
     set(Mode::Note(text.to_string()));
+}
+
+/// A time ran out and its switch was made: "3 minutes over" with a tick in the small pill, for a moment. `worked` false:
+/// the switch did not answer, so an amber "!" instead.
+pub fn time_over(text: &str, worked: bool) {
+    const STAYS: Duration = Duration::from_millis(3600);
+    {
+        let mut s = small_state().lock().unwrap();
+        let text = sentence_case(text.trim());
+        set_locked(&mut s, if worked { Mode::Done(text) } else { Mode::Note(text) });
+        s.expires = Some(Instant::now() + if worked { STAYS } else { STAYS * 2 });
+    }
+    wake_window(&SMALL_HWND);
 }
 
 /// A question shown in the pill and not said out loud ("Copy “report.pdf” and 2 more?"); the next
@@ -381,7 +409,7 @@ pub struct OutOfCapture(Vec<isize>);
 impl OutOfCapture {
     pub fn new() -> Self {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
-        let hidden: Vec<isize> = [PILL_HWND.load(Ordering::Acquire) as isize, crate::marks::window(), crate::pointer::window()]
+        let hidden: Vec<isize> = [PILL_HWND.load(Ordering::Acquire), SMALL_HWND.load(Ordering::Acquire), crate::marks::window(), crate::pointer::window()]
             .into_iter()
             .filter(|h| *h != 0 && unsafe { SetWindowDisplayAffinity(*h as _, WDA_EXCLUDEFROMCAPTURE) } != 0)
             .collect();
@@ -433,6 +461,9 @@ const ROWS: usize = 2; // lines of text at a time; more of them scroll
 const MAX_LINES: usize = 120; // what is longer ends with "…"
 const READ: f32 = 1.8; // seconds per line of a long text that is only shown
 const TOP_GAP: f32 = 8.0; // below the top of the work area
+const BELOW: f32 = 8.0; // between the pill and the small one under it
+const COMES_IN: f32 = 0.42; // seconds the small pill takes to come down
+const GOES_IN: f32 = 0.36; // and to go back up
 const MAX_W: f32 = PAD_L + ORB + GAP + TEXT_MAX + GAP + 96.0 + PAD_R;
 
 pub(crate) const ICE: [f32; 3] = [0.400, 0.843, 1.000];
@@ -713,8 +744,9 @@ fn draw_static(cv: &mut Canvas, g: Geo, text: &TextMask, text_col: [f32; 3], tex
     }
 }
 
-/// The round badge on the left: a glow that grows with the level, a gradient body, and its glyph.
-fn draw_orb(cv: &mut Canvas, g: Geo, accent: [f32; 3], glyph: Glyph, level: f32, t: f32, vis_core: f32) {
+/// The round badge on the left: a glow that grows with the level, a gradient body, and its glyph (`drawn`: how much of a
+/// tick is there already, 0 to 1).
+fn draw_orb(cv: &mut Canvas, g: Geo, accent: [f32; 3], glyph: Glyph, level: f32, t: f32, vis_core: f32, drawn: f32) {
     let s = g.s;
     let ox = g.left() + (PAD_L + ORB / 2.0) * s;
     let oy = g.cy;
@@ -746,7 +778,15 @@ fn draw_orb(cv: &mut Canvas, g: Geo, accent: [f32; 3], glyph: Glyph, level: f32,
             });
         }
         Glyph::Tick => {
-            let pts = [(-4.6 * s, 0.2 * s), (-1.4 * s, 3.4 * s), (4.8 * s, -3.4 * s)];
+            // the short stroke is a third of the way
+            let (short, long) = ((drawn * 3.0).min(1.0), ((drawn * 3.0 - 1.0) / 2.0).clamp(0.0, 1.0));
+            if short <= 0.0 {
+                return;
+            }
+            let (from, corner, to) = ((-4.6 * s, 0.2 * s), (-1.4 * s, 3.4 * s), (4.8 * s, -3.4 * s));
+            let part = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            let knee = part(from, corner, short);
+            let pts = [from, knee, if long > 0.0 { part(corner, to, long) } else { part(from, corner, short * 0.98) }];
             let rad = 1.15 * s;
             cv.each(ox - 7.0 * s, oy - 6.0 * s, ox + 7.0 * s, oy + 6.0 * s, |p, x, y| {
                 let (dx, dy) = (x - ox, y - oy);
@@ -1032,8 +1072,21 @@ pub(crate) unsafe fn new_dib(dc: HDC, w: i32, h: i32, bits: &mut *mut core::ffi:
     CreateDIBSection(dc, &info, DIB_RGB_COLORS, bits, std::ptr::null_mut(), 0)
 }
 
+/// Where the pill is, for the small one that hangs under it.
+#[derive(Clone, Copy, Default)]
+struct Above {
+    there: bool,
+    anchor: (i32, i32),
+    scale: f32,
+    h: f32,
+}
+
 struct Pill {
     hwnd: HWND,
+    /// The second pill: it has a state of its own and hangs under the first
+    small: bool,
+    /// How far it is moved down now to make room for the pill above
+    below: f32,
     timer: bool,
     shown: bool,
     scale: f32,
@@ -1079,6 +1132,8 @@ struct Pill {
 
 thread_local! {
     static PILL: RefCell<Option<Pill>> = const { RefCell::new(None) };
+    static SMALL: RefCell<Option<Pill>> = const { RefCell::new(None) };
+    static ABOVE: Cell<Above> = const { Cell::new(Above { there: false, anchor: (0, 0), scale: 0.0, h: 0.0 }) };
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -1095,8 +1150,30 @@ unsafe fn run() {
     wc.hInstance = hinst;
     wc.lpszClassName = class.as_ptr();
     RegisterClassExW(&wc);
+    for (small, window) in [(false, &PILL_HWND), (true, &SMALL_HWND)] {
+        let hwnd = make_window(&class, hinst);
+        if hwnd.is_null() {
+            if small {
+                continue;
+            }
+            return;
+        }
+        let which = if small { &SMALL } else { &PILL };
+        which.with(|p| *p.borrow_mut() = Some(Pill { small, ..Pill::new(hwnd) }));
+        window.store(hwnd as isize, Ordering::Release);
+        // a state set before the window existed
+        PostMessageW(hwnd, WM_PILL_WAKE, 0, 0);
+    }
+    let mut msg: MSG = std::mem::zeroed();
+    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+unsafe fn make_window(class: &[u16], hinst: HINSTANCE) -> HWND {
     let title = wide("Mimir");
-    let hwnd = CreateWindowExW(
+    CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         class.as_ptr(),
         title.as_ptr(),
@@ -1109,27 +1186,14 @@ unsafe fn run() {
         std::ptr::null_mut(),
         hinst,
         std::ptr::null(),
-    );
-    if hwnd.is_null() {
-        return;
-    }
-    PILL.with(|p| {
-        *p.borrow_mut() = Some(Pill::new(hwnd));
-    });
-    PILL_HWND.store(hwnd as isize, Ordering::Release);
-    // a state set before the window existed
-    PostMessageW(hwnd, WM_PILL_WAKE, 0, 0);
-    let mut msg: MSG = std::mem::zeroed();
-    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    )
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let which = if hwnd as isize == SMALL_HWND.load(Ordering::Acquire) { &SMALL } else { &PILL };
     match msg {
         WM_PILL_WAKE | WM_TIMER => {
-            PILL.with(|p| {
+            which.with(|p| {
                 if let Ok(mut b) = p.try_borrow_mut() {
                     if let Some(pill) = b.as_mut() {
                         pill.frame();
@@ -1139,7 +1203,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            PILL.with(|p| {
+            which.with(|p| {
                 if let Ok(mut b) = p.try_borrow_mut() {
                     if let Some(pill) = b.as_mut() {
                         if pill.shown {
@@ -1161,6 +1225,8 @@ impl Pill {
         let now = Instant::now();
         Pill {
             hwnd,
+            small: false,
+            below: 0.0,
             timer: false,
             shown: false,
             scale: 0.0,
@@ -1202,6 +1268,14 @@ impl Pill {
 
     /// The monitor of the window in front: the pill sits centred at the top of its work area.
     unsafe fn place(&mut self) {
+        let above = ABOVE.get();
+        if self.small && above.there {
+            self.anchor = above.anchor;
+            if (above.scale - self.scale).abs() > 0.01 || self.font.is_null() {
+                self.set_scale(above.scale);
+            }
+            return;
+        }
         let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -1320,17 +1394,29 @@ impl Pill {
             w += GAP + right_w;
         }
         let h = H1 + LINE * (self.text.lines.clamp(1, ROWS) - 1) as f32;
-        (w.max(MIN_W).min(MAX_W) * s, h * s)
+        (w.max(if self.small { 0.0 } else { MIN_W }).min(MAX_W) * s, h * s)
+    }
+
+    /// How far down the small pill has to be: under the pill above, or at the top when there is none.
+    fn room_above(&self) -> f32 {
+        let above = ABOVE.get();
+        if self.small && above.there && above.anchor == self.anchor { above.h + BELOW * self.scale } else { 0.0 }
+    }
+
+    /// How much of the tick is drawn: in the small pill it is written while the pill comes down.
+    fn tick(&self, now: Instant) -> f32 {
+        if self.small { smoothstep(0.22, 0.62, now.duration_since(self.text_at).as_secs_f32()) } else { 1.0 }
     }
 
     unsafe fn frame(&mut self) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
+        // the small pill's first frame is the start of its way down
+        let dt = if self.small && !self.shown { 0.0 } else { now.duration_since(self.last).as_secs_f32().min(0.1) };
         self.last = now;
 
         // the newest state, with time limits applied
         let (seq, mode, voice) = {
-            let mut s = state().lock().unwrap();
+            let mut s = if self.small { small_state() } else { state() }.lock().unwrap();
             if let Some(limit) = time_limit(&s.mode, s.since, s.expires) {
                 if now >= limit {
                     let base = s.base.clone();
@@ -1380,14 +1466,24 @@ impl Pill {
         }
 
         let (tw, th) = self.target_size();
+        let room = self.room_above();
         if self.want && !self.shown {
             self.vis = 0.0;
-            self.w = tw * 0.82;
+            self.w = if self.small { tw } else { tw * 0.82 };
             self.h = th;
+            self.below = room;
         }
         let k = |tau: f32| 1.0 - (-dt / tau).exp();
         let target_vis = if self.want { 1.0 } else { 0.0 };
-        self.vis += (target_vis - self.vis) * k(if self.want { 0.055 } else { 0.07 });
+        if self.small {
+            self.vis = glide(self.vis, self.want, dt);
+        } else {
+            self.vis += (target_vis - self.vis) * k(if self.want { 0.055 } else { 0.07 });
+        }
+        self.below += (room - self.below) * k(0.09);
+        if (room - self.below).abs() < 0.3 {
+            self.below = room;
+        }
         if (target_vis - self.vis).abs() < 0.004 {
             self.vis = target_vis;
         }
@@ -1429,6 +1525,9 @@ impl Pill {
         }
         self.level = self.bands[0].max(self.bands[1]).max(self.bands[2]);
         self.wave.step(dt, self.level);
+        if !self.small {
+            ABOVE.set(Above { there: self.want, anchor: self.anchor, scale: self.scale, h: self.h });
+        }
 
         if !self.want && self.vis <= 0.0 {
             ShowWindow(self.hwnd, SW_HIDE);
@@ -1446,6 +1545,8 @@ impl Pill {
             || self.h != th
             || self.text_alpha < 1.0
             || self.scroll != scroll_to
+            || self.below != room
+            || self.tick(now) < 1.0
             || matches!(self.look.right, Right::Spinner);
         let pace = if moving { 15 } else { 33 };
         if !self.timer || pace != self.pace {
@@ -1485,12 +1586,12 @@ impl Pill {
         }
         self.frame_buf.clear();
         self.frame_buf.extend_from_slice(&self.cache);
-        let t = now.duration_since(self.born).as_secs_f32();
+        let (t, tick) = (now.duration_since(self.born).as_secs_f32(), self.tick(now));
         {
             let mut cv = Canvas { px: &mut self.frame_buf, w: ww, h: wh };
             let lvl = self.level;
             let core = if self.look.level == Level::Calm { 0.8 } else { 1.0 };
-            draw_orb(&mut cv, g, self.look.accent, self.look.glyph, lvl, t, core);
+            draw_orb(&mut cv, g, self.look.accent, self.look.glyph, lvl, t, core, tick);
             let right_x = g.left() + 2.0 * g.hw - PAD_R * s;
             match self.look.right {
                 Right::None => {}
@@ -1506,7 +1607,9 @@ impl Pill {
             dst.copy_from_slice(src);
         }
         GdiFlush();
-        let slide = (-7.0 * s * (1.0 - self.vis)).round() as i32;
+        // the small pill comes all the way: from above the edge of the screen, or from behind the pill above
+        let way = if self.small { self.h } else { 7.0 * s };
+        let slide = (self.below - way * (1.0 - self.vis)).round() as i32;
         let pt_dst = POINT { x: self.anchor.0 - ww / 2, y: self.anchor.1 - m + slide };
         let size = SIZE { cx: ww, cy: wh };
         let pt_src = POINT { x: 0, y: 0 };
@@ -1522,8 +1625,18 @@ impl Pill {
         if !self.shown {
             self.shown = true;
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let behind = if self.small && ABOVE.get().there { PILL_HWND.load(Ordering::Acquire) as HWND } else { HWND_TOPMOST };
+            SetWindowPos(self.hwnd, behind, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+    }
+}
+
+/// The next step of the small pill's way, 0 (gone) to 1 (there): it slows down as it arrives and speeds up as it leaves.
+fn glide(at: f32, comes: bool, dt: f32) -> f32 {
+    if comes {
+        1.0 - (1.0 - ((1.0 - (1.0 - at).max(0.0).cbrt()) + dt / COMES_IN).min(1.0)).powi(3)
+    } else {
+        (at.max(0.0).cbrt() - dt / GOES_IN).max(0.0).powi(3)
     }
 }
 
@@ -1589,7 +1702,7 @@ fn render_preview(mode: &Mode, scale: f32, bands: Bands, t: f32, scroll: f32) ->
         {
             let mut cv = Canvas { px: &mut buf, w: ww, h: wh };
             draw_static(&mut cv, g, &p.text, col, a, scroll * p.line_px as f32);
-            draw_orb(&mut cv, g, p.look.accent, p.look.glyph, p.level, 0.4, 1.0);
+            draw_orb(&mut cv, g, p.look.accent, p.look.glyph, p.level, 0.4, 1.0, 1.0);
             let right_x = g.left() + 2.0 * g.hw - PAD_R * s;
             match p.look.right {
                 Right::None => {}
@@ -1699,6 +1812,103 @@ mod tests {
         status("listening");
         assert_eq!(state().lock().unwrap().mode, Mode::Hidden);
         assert_eq!(sentence_case("press ctrl+t"), "Press ctrl+t");
+    }
+
+    /// "3 minutes over" has a pill of its own: what Mimir says at that moment stays where it is.
+    #[test]
+    fn the_small_pill_comes_and_goes() {
+        // the timed switches of other tests use it too
+        let _alone = crate::home::tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        time_over("3 minutes over", true);
+        {
+            let s = small_state().lock().unwrap();
+            assert_eq!(s.mode, Mode::Done("3 minutes over".into()));
+            assert_eq!(look(&s.mode).glyph, Glyph::Tick);
+            let stays = time_limit(&s.mode, s.since, s.expires).unwrap().duration_since(s.since);
+            assert!((3500..3800).contains(&stays.as_millis()), "{stays:?}");
+            assert_eq!(s.base, Mode::Hidden);
+        }
+        assert_ne!(state().lock().unwrap().mode, Mode::Done("3 minutes over".into()));
+        time_over("3 minutes over, but the tube light didn't go off", false);
+        assert_eq!(look(&small_state().lock().unwrap().mode).glyph, Glyph::Bang);
+        // its way: down without a jump, there after 0.42 seconds, and up again
+        let (mut at, mut steps) = (0.0f32, 0);
+        while at < 1.0 {
+            let next = glide(at, true, 0.015);
+            assert!(next > at && next - at < 0.12, "{at} -> {next}");
+            (at, steps) = (next, steps + 1);
+        }
+        assert!((27..31).contains(&steps), "{steps}");
+        while at > 0.0 {
+            let next = glide(at, false, 0.015);
+            assert!(next < at && at - next < 0.13, "{at} -> {next}");
+            (at, steps) = (next, steps + 1);
+        }
+        assert!((50..57).contains(&steps), "{steps}");
+    }
+
+    /// The small pill on this screen, alone and then under the pill (MIMIR_PILL_LIVE=folder, as above): pictures of the
+    /// top of the screen while it comes, stays and goes.
+    #[test]
+    #[ignore]
+    fn live_time_over() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{CAPTUREBLT, SRCCOPY};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+        let dir = std::env::var("MIMIR_PILL_LIVE").unwrap_or_else(|_| ".".into());
+        start();
+        std::thread::sleep(Duration::from_millis(600));
+        let _real = crate::screen::PhysicalPixels::new();
+        let small = || unsafe {
+            let h = SMALL_HWND.load(Ordering::Acquire) as HWND;
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            (IsWindowVisible(h) != 0).then_some(r)
+        };
+        let until = |t: Instant, ms: u64| std::thread::sleep((t + Duration::from_millis(ms)).saturating_duration_since(Instant::now()));
+        let mut rest = [0; 2];
+        for (n, name) in ["alone", "under"].into_iter().enumerate() {
+            if n == 1 {
+                speaking(&["Aye, the kettle's a fine invention, lad, but I'm still a voice in a box.".to_string()], 0, &[], 0);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let t = Instant::now();
+            time_over("3 minutes over", true);
+            for ms in [90, 200, 420, 900, 3300, 3700, 3800, 4300] {
+                until(t, ms);
+                let r = small();
+                println!("{name} {ms} ms: {:?}", r.map(|r| (r.left, r.top, r.right, r.bottom)));
+                if let Some(r) = r {
+                    if ms == 900 {
+                        rest[n] = r.top;
+                    }
+                    let mid = (r.left + r.right) / 2;
+                    let shot = crate::screen::capture_rect_rop(mid - 330, r.top.max(0) / 200 * 200, 660, 150, 4000, SRCCOPY | CAPTUREBLT).expect("capture");
+                    std::fs::write(format!("{dir}/over_{name}_{ms:04}.jpg"), &shot.jpeg).unwrap();
+                }
+            }
+            assert!(small().is_none(), "gone again");
+        }
+        speech_done();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(rest[1] >= rest[0] + 45, "under the pill, not on it: {rest:?}");
+        // he starts to talk while it is there, and stops: it makes room and goes back up
+        let t = Instant::now();
+        time_over("3 minutes over", true);
+        let mut tops = Vec::new();
+        for ms in [700, 850, 1500, 1700, 3300] {
+            if ms == 850 {
+                speaking(&["Aye, lad.".to_string()], 0, &[], 0);
+            } else if ms == 1700 {
+                speech_done(); // the pill above stays 0.9 seconds more
+            }
+            until(t, ms);
+            tops.push(small().expect("still there").top);
+        }
+        println!("he talks meanwhile: {tops:?}");
+        assert!(tops[0] == rest[0] && tops[2] >= rest[0] + 45 && tops[4] == rest[0], "{tops:?}");
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(small().is_none(), "gone again");
     }
 
     /// What the pill costs while it listens, in percent of one processor core (needs the screen).

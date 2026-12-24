@@ -600,8 +600,8 @@ fn once_it_is_said(asked: Instant, first_wait: Duration, speaking: impl Fn() -> 
     Instant::now()
 }
 
-/// The steps after the first, in a background thread: no timer, no alarm, nothing said, only a line
-/// in mimir.log. A newer plan for the same device stops whatever is still waiting here. `as_it_is`: nothing is
+/// The steps after the first, in a background thread: no timer, no alarm, nothing said, only "3 minutes over" in a small
+/// pill at the top of the screen and a line in mimir.log. A newer plan for the same device stops whatever is still waiting here. `as_it_is`: nothing is
 /// switched right now, the light stays as it is until the first step.
 fn run_later(ha: HaClient, dev: &'static VoiceDevice, id: u64, steps: Vec<(u64, bool)>, as_it_is: bool) {
     let asked = Instant::now();
@@ -613,11 +613,13 @@ fn run_later(ha: HaClient, dev: &'static VoiceDevice, id: u64, steps: Vec<(u64, 
         }
         let mut from = once_it_is_said(asked, Duration::from_secs(first_wait), crate::audio::is_speaking);
         for (delay, on) in steps {
-            wait_for_step(dev.entity_id, id, from + Duration::from_secs(delay), on);
+            let more = wait_for_step(dev.entity_id, id, from + Duration::from_secs(delay), on);
             if !is_current(dev.entity_id, id) {
                 return;
             }
-            let msg = match switch_now(&ha, dev, on) {
+            let done = switch_now(&ha, dev, on);
+            crate::overlay::time_over(&over_text(delay + more.as_secs(), dev.name, on, done.is_ok()), done.is_ok());
+            let msg = match done {
                 Ok(()) => {
                     if let Some(l) = last().as_mut().filter(|l| l.device.entity_id == dev.entity_id) {
                         l.over = Some((on, Instant::now()));
@@ -635,6 +637,12 @@ fn run_later(ha: HaClient, dev: &'static VoiceDevice, id: u64, steps: Vec<(u64, 
         }
         end_plan(dev.entity_id, id);
     });
+}
+
+/// What the small pill says when a wait is over: "3 minutes over".
+fn over_text(secs: u64, name: &str, on: bool, worked: bool) -> String {
+    let over = format!("{} over", format_duration_friendly(secs));
+    if worked { over } else { format!("{}, but the {} didn't go {}", over, name, on_off(on)) }
 }
 
 /// The newest plan of a device.
@@ -680,23 +688,24 @@ fn is_current(entity: &str, id: u64) -> bool {
     plans().lock().unwrap().get(entity).is_some_and(|p| p.id == id)
 }
 
-/// Sleeps until `at`, and longer when he asks for more time meanwhile.
-fn wait_for_step(entity: &str, id: u64, at: Instant, on: bool) {
+/// Sleeps until `at`, and longer when he asks for more time meanwhile: how much more it was.
+fn wait_for_step(entity: &str, id: u64, at: Instant, on: bool) -> Duration {
     let set = |f: &dyn Fn(&mut Waiting)| {
         if let Some(p) = plans().lock().unwrap().get_mut(entity).filter(|p| p.id == id) {
             f(p);
         }
     };
     set(&|p| p.next = Some((at, on)));
-    loop {
+    let more = loop {
         let more = plans().lock().unwrap().get(entity).filter(|p| p.id == id).map_or(Duration::ZERO, |p| p.more);
         let left = (at + more).saturating_duration_since(Instant::now());
         if left.is_zero() {
-            break;
+            break more;
         }
         std::thread::sleep(left);
-    }
+    };
     set(&|p| (p.next, p.more) = (None, Duration::ZERO));
+    more
 }
 
 fn end_plan(entity: &str, id: u64) {
@@ -1794,6 +1803,14 @@ pub mod tests {
             "the 'on after 1 second' was replaced by the newer request: {seen:?}"
         );
         assert!(brain.timer_mgr.lock().unwrap().list_timers().is_empty(), "never a timer");
+    }
+
+    #[test]
+    fn what_the_small_pill_says() {
+        assert_eq!(over_text(180, "tube light", false, true), "3 minutes over");
+        assert_eq!(over_text(60, "tube light", false, true), "1 minute over");
+        assert_eq!(over_text(30, "tube light", true, true), "30 seconds over");
+        assert_eq!(over_text(180, "tube light", false, false), "3 minutes over, but the tube light didn't go off");
     }
 
     /// 24 Dec, 6:17 PM: "Try turning off the light now." went to the chat model, which said that it cannot perform actions.
