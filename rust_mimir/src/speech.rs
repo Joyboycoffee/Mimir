@@ -325,6 +325,33 @@ pub fn mend(text: &str) -> String {
     icon_heard(&out).unwrap_or(out)
 }
 
+/// "Try turning off the light now.", "would you mind closing Spotify?": the order in it, "turn off the light now." (24 Dec: no
+/// rule knew it, and the chat model answered that it is a language model and cannot switch anything).
+pub fn plain_order(text: &str) -> String {
+    const POLITE: &[&str] = &["okay", "ok", "now", "and", "then", "so", "please", "just", "yeah", "well", "no", "can", "could", "will", "would", "you", "hey", "mimir", "lad", "bro", "man", "also"];
+    const DOING: &[(&str, &str)] = &[
+        ("turning", "turn"), ("switching", "switch"), ("putting", "put"), ("opening", "open"), ("closing", "close"), ("playing", "play"), ("pausing", "pause"),
+        ("resuming", "resume"), ("skipping", "skip"), ("muting", "mute"), ("unmuting", "unmute"), ("minimizing", "minimize"), ("minimising", "minimise"),
+        ("maximizing", "maximize"), ("maximising", "maximise"), ("clicking", "click"), ("pressing", "press"), ("typing", "type"), ("searching", "search"),
+        ("setting", "set"), ("increasing", "increase"), ("decreasing", "decrease"), ("lowering", "lower"), ("raising", "raise"), ("locking", "lock"),
+    ];
+    let shown: Vec<&str> = text.split_whitespace().collect();
+    let w: Vec<String> = shown.iter().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).collect();
+    let start = w.iter().position(|x| !POLITE.contains(&x.as_str())).unwrap_or(w.len());
+    let at = match w[start..].iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["try", "to", ..] | ["how", "about", ..] => start + 2,
+        ["try", "and", ..] => start + 2,
+        ["try", ..] => start + 1,
+        ["mind", ..] if start > 0 => start + 1,
+        _ => return text.to_string(),
+    };
+    let Some(word) = w.get(at) else { return text.to_string() };
+    let verb = DOING.iter().find(|(ing, base)| word == ing || word == base).map(|(_, base)| *base);
+    // "try again", "try this one": no order in other words
+    let Some(verb) = verb.filter(|_| w.len() > at + 1) else { return text.to_string() };
+    std::iter::once(verb).chain(shown[at + 1..].iter().copied()).collect::<Vec<_>>().join(" ")
+}
+
 /// "Press the microphone, I can't.": the "icon" at the end of what is to be pressed, as speech-to-text wrote it.
 fn icon_heard(text: &str) -> Option<String> {
     const BEFORE: &[&str] = &["okay", "ok", "now", "and", "then", "so", "please", "just", "yeah", "no", "can", "could", "will", "would", "you", "hey", "mimir", "i", "said"];
@@ -731,6 +758,25 @@ pub fn unglue_verbs(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_order_in_other_words() {
+        for (said, order) in [
+            ("Try turning off the light now.", "turn off the light now."),
+            ("Can you try to turn off the tube light?", "turn off the tube light?"),
+            ("Would you mind closing Spotify?", "close Spotify?"),
+            ("Okay, try switching on the fan.", "switch on the fan."),
+            ("How about playing some music?", "play some music?"),
+        ] {
+            assert_eq!(super::plain_order(said), order);
+        }
+        for s in [
+            "Try again.", "Turn off the light.", "I tried turning off the light, but it never did.", "Did you try turning it off?", "Never mind turning it off.",
+            "Mind the gap.", "Try this one.", "Try turning.", "How about you?", "I was turning off the light.", "",
+        ] {
+            assert_eq!(super::plain_order(s), s);
+        }
+    }
 
     #[test]
     fn a_chorus_repeats() {

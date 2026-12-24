@@ -2856,6 +2856,7 @@ impl MimirBrain {
         self.chain_after_open = false;
         // "Hey Mamayr. Hey Mamayr. Who ...", "Hey David. Play ...": a misheard wake word is not part of the request
         let unwoken = crate::speech::mend(&crate::speech::unglue_verbs(&crate::speech::strip_wake_words(crate::said::drop_greeting(user_text))));
+        let unwoken = crate::speech::plain_order(&unwoken);
         let request = if unwoken.trim().is_empty() { user_text } else { unwoken.as_str() };
         // "Create a routine called study mode: open Brave, then ...": the steps are the routine's, not
         // commands to run now
@@ -3881,8 +3882,15 @@ fn gives_an_order(user_text: &str) -> bool {
 /// The reply says something was done or is being done, and it was not. A tool call written out as text is none either.
 fn false_claim(user_text: &str, reply: &str, switched: bool, any_ok: bool) -> bool {
     reply.contains("<tool_call") || reply.contains("<function")
+        || (!any_ok && gives_an_order(user_text) && denies_having_hands(reply))
         || (!switched && crate::home::claims_a_switch(user_text, reply))
         || (!any_ok && (claims_pc_action(reply) || only_nods(user_text, reply) || claims_to_be_at_it(user_text, reply)))
+}
+
+/// "I cannot perform actions. I am a large language model ...", to "Turn off the light" (24 Dec), with the tools at hand.
+fn denies_having_hands(reply: &str) -> bool {
+    let r = bare_words(reply).join(" ");
+    ["large language model", "i am an ai", "im an ai", "as an ai", "cannot perform actions", "cant perform actions", "interact with the physical world"].iter().any(|p| r.contains(p))
 }
 
 /// After it was told that nothing has happened: the answer to an order that neither asks back nor says it can't is a claim
@@ -4076,6 +4084,14 @@ fn is_emoji(c: char) -> bool {
 #[cfg(test)]
 mod press_confirm_tests {
     use super::*;
+
+    #[test]
+    fn he_does_have_hands() {
+        let reply = "I cannot perform actions. I am a large language model, an AI assistant. I can't turn off your lights.";
+        assert!(false_claim("turn off the light now.", reply, false, false));
+        assert!(!false_claim("Are you an AI?", "Aye, I am an AI, lad.", false, false));
+        assert!(!false_claim("turn off the oven", "I can't reach an oven, lad.", false, false));
+    }
 
     #[test]
     fn music_that_has_no_name_yet() {

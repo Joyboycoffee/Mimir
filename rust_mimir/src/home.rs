@@ -1796,6 +1796,22 @@ pub mod tests {
         assert!(brain.timer_mgr.lock().unwrap().list_timers().is_empty(), "never a timer");
     }
 
+    /// 24 Dec, 6:17 PM: "Try turning off the light now." went to the chat model, which said that it cannot perform actions.
+    #[test]
+    fn an_order_in_other_words_switches_the_light() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (url, server) = fake_ha("on", 1500);
+        let mut brain = crate::brain::MimirBrain::new("INVALID_CLOUD_KEY".into(), HaClient::new(url, "test-token".into()));
+        brain.private_mode = true; // nothing goes out
+        for said in ["Try turning off the light now.", "Would you mind switching the tube light off?"] {
+            let reply = brain.ask(said).expect("ask failed");
+            assert_eq!(brain.last_backend, "local-ha", "{said} -> {reply}");
+        }
+        let seen = server.join().unwrap();
+        let did = calls(&seen).into_iter().filter(|c| c != LET_GO).collect::<Vec<_>>();
+        assert_eq!(did, vec![format!("turn_off {TUBE}"); 2], "{seen:?}");
+    }
+
     /// 23 Dec, 7:52 PM: the light had just gone off, "Give me another 40 seconds" was only answered with "it's back on",
     /// and "it never turned on" with an apology.
     #[test]
