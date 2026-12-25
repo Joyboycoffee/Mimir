@@ -60,8 +60,31 @@ fn pieces<'a>(text: &'a str, marks: &[char]) -> Vec<&'a str> {
     out.into_iter().map(str::trim).filter(|p| p.chars().any(char::is_alphanumeric)).collect()
 }
 
-fn sentences(text: &str) -> Vec<&str> {
+pub fn sentences(text: &str) -> Vec<&str> {
     pieces(text, &['.', '!', '?', ';', '\u{2026}'])
+}
+
+/// The parts of one sentence: at its commas, or where there are none, at its "and".
+pub fn parts(sentence: &str) -> Vec<&str> {
+    let at_commas = pieces(sentence, &[',', ':']);
+    if at_commas.len() > 1 {
+        return at_commas;
+    }
+    let low = sentence.to_ascii_lowercase();
+    for and in [" and also ", " and then ", " and ", " also ", " but "] {
+        if low.contains(and) {
+            let mut out = Vec::new();
+            let mut from = 0;
+            while let Some(i) = low[from..].find(and) {
+                out.push(sentence[from..from + i].trim());
+                from += i + and.len();
+            }
+            out.push(sentence[from..].trim());
+            out.retain(|p| p.chars().any(char::is_alphanumeric));
+            return out;
+        }
+    }
+    at_commas
 }
 
 /// A command whose words leave no doubt, also in the middle of other talk: the light, the player with a word for what
@@ -76,7 +99,7 @@ fn sure(cmd: &str) -> bool {
 
 /// A whole command of two words or more, for where only a name stood in front of it: also "scroll down", "new tab".
 fn whole(cmd: &str) -> bool {
-    sure(cmd) || (words(cmd).len() >= 2 && crate::desk::is_complete_command(cmd))
+    sure(cmd) || (words(cmd).len() >= 2 && (crate::desk::is_complete_command(cmd) || crate::basics::read(cmd).is_some()))
 }
 
 /// The words a command starts with. "The lights off" is a command only when nothing stands before it.
@@ -135,6 +158,8 @@ fn in_sentence(s: &str) -> Option<String> {
 fn takes_back(s: &str) -> bool {
     let w = words(s);
     match w.first().map(String::as_str) {
+        // "Skip this song. Not a good one."
+        Some("not") if w.len() > 1 && matches!(w[1].as_str(), "a" | "bad" | "good" | "my" | "so" | "very") => false,
         Some("no") => w.len() == 1 || w[1..].iter().any(|x| has(TAKES_BACK, x) || matches!(x.as_str(), "please" | "it" | "that" | "you" | "i")),
         Some(first) => has(TAKES_BACK, first) || w.iter().any(|x| matches!(x.as_str(), "dont" | "cancel" | "nevermind")),
         None => false,
@@ -143,6 +168,36 @@ fn takes_back(s: &str) -> bool {
 
 fn is_question(s: &str) -> bool {
     s.trim_end().ends_with('?') || words(s).first().is_some_and(|w| has(ASKS, w))
+}
+
+/// A question that wants an answer. Not "how is it going?", and not the two or three words speech-to-text made of the wake
+/// word in front of a command ("Kang Karay? Turn on the light.").
+fn asks_something(s: &str, before_the_command: bool) -> bool {
+    let w = words(s);
+    let noise = before_the_command && w.len() <= 3 && !w.iter().any(|w| has(ASKS, w));
+    is_question(s) && !noise && !crate::talk::is_greeting(s)
+}
+
+/// "How are you? Turn off the light.": what is said back to that, in front of the rest.
+pub fn greeted(text: &str) -> Option<&'static str> {
+    pieces(text, &['.', '!', '?', ',', ';', '\u{2026}']).iter().find_map(|p| crate::talk::kind(p).and_then(crate::talk::in_passing))
+}
+
+/// "Good morning. Turn on the light and pause the music.": what is said back to the greeting, and the rest, when that is
+/// a command.
+pub fn greeting_first(text: &str) -> Option<(Option<&'static str>, &str)> {
+    let all = pieces(text, &['.', '!', '?', ',', ';', '\u{2026}']);
+    let greetings = all.iter().take_while(|p| crate::talk::is_greeting(p)).count();
+    let rest = &text[all.get(greetings)?.as_ptr() as usize - text.as_ptr() as usize..];
+    let command = words(rest).first().is_some_and(|w| has(STARTS, w)) || crate::multi::starts_as_command(rest) || crate::basics::read(rest).is_some();
+    (greetings > 0 && command).then(|| (greeted(&text[..rest.as_ptr() as usize - text.as_ptr() as usize]), rest))
+}
+
+/// "Good night. Good night.", "Stop. Stop.": one order, said again, and nothing else.
+pub fn one_order_again(text: &str) -> bool {
+    let all = pieces(text, &['.', '!', '?', ',', ';', '\u{2026}']);
+    let order = |s: &str| whole(s) || crate::media::parse(s).is_some() || crate::brain::detect_goodnight_intent(s);
+    said_twice(text).is_some_and(|once| order(&once)) || all.len() > 1 && all.iter().all(|p| words(p) == words(all[0])) && order(all[0])
 }
 
 /// "turn off the lights turn off the lights": the half, when both halves are the same.
@@ -167,18 +222,21 @@ pub fn command_inside(text: &str) -> Option<String> {
     // "Why did the lights turn off? Turn it on."
     if let [q, cmd] = all[..] {
         let w = words(cmd);
-        let on = match w.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            ["turn" | "switch", "it" | "them", "back", p @ ("on" | "off")] | ["turn" | "switch", "it" | "them", p @ ("on" | "off")]
-            | ["turn" | "switch", p @ ("on" | "off"), "it"] => Some(p),
+        // "Why are the lights on? Please make them off."
+        let on = match w.iter().map(String::as_str).filter(|w| !matches!(*w, "please" | "now" | "just" | "then" | "so")).collect::<Vec<_>>()[..] {
+            ["turn" | "switch" | "make" | "put", "it" | "them", "back", p @ ("on" | "off")] | ["turn" | "switch" | "make" | "put", "it" | "them", p @ ("on" | "off")]
+            | ["turn" | "switch", p @ ("on" | "off"), "it" | "them"] => Some(p),
             _ => None,
         };
         if let Some(on) = on.filter(|_| words(q).iter().any(|w| matches!(w.as_str(), "light" | "lights" | "tubelight"))) {
             return Some(format!("turn {} the light", on));
         }
     }
+    // "Kang Karay? Turn on the light for ten seconds.": with a time in it only as a sentence of its own
+    let order_in = |s: &str| in_sentence(s).or_else(|| (all.len() > 1 && crate::home::is_for_a_device(s)).then(|| s.to_string()));
     let mut found: Option<(usize, String)> = None;
     for (i, s) in all.iter().enumerate() {
-        match (in_sentence(s), &found) {
+        match (order_in(s), &found) {
             (Some(c), None) => found = Some((i, c)),
             // said again: "Mimir, lights off. Lights off."
             (Some(c), Some((_, f))) if words(&c).ends_with(&words(f)) || words(f).ends_with(&words(&c)) => {}
@@ -189,9 +247,9 @@ pub fn command_inside(text: &str) -> Option<String> {
     let (at, cmd) = found?;
     let more = all.iter().enumerate().any(|(i, s)| {
         let w = words(s);
-        let same = in_sentence(s).is_some();
+        let same = order_in(s).is_some();
         let another = !same && w.len() >= 2 && has(STARTS, &w[0]);
-        i != at && !same && (is_question(s) || another || (i > at && takes_back(s) && (i == at + 1 || w.len() <= 4)))
+        i != at && !same && (asks_something(s, i < at) || another || (i > at && takes_back(s) && (i == at + 1 || w.len() <= 4)))
     });
     // in the middle of a long talk it is likelier about something else
     let at_an_end = at == 0 || at + 1 == all.len() || all.len() <= 3;
@@ -209,6 +267,39 @@ pub fn called_off(text: &str) -> bool {
         let w = words(p);
         takes_back(p) && w.iter().all(|w| has(BACK, w))
     })
+}
+
+/// "Turn off the lights. No. No, no, no.": an order, and taken back in the same breath.
+pub fn taken_back(text: &str) -> bool {
+    let all = pieces(text, &['.', '!', '?', ',', ';', '\u{2026}']);
+    // "Uh, turn off the lights. No."
+    let all: Vec<&str> = all.into_iter().skip_while(|p| crate::talk::says_nothing(p) || crate::talk::kind(p) == Some(crate::talk::Kind::Okay)).collect();
+    all.len() > 1 && whole(all[0]) && called_off(text)
+}
+
+/// Something said besides a command: "I love this one." next to "Turn it up.". Not a question, and nothing he wants done
+/// or known.
+pub fn is_remark(text: &str) -> bool {
+    const SAYS: &[&str] = &[
+        "i", "im", "ive", "ill", "you", "youre", "he", "hes", "she", "shes", "we", "were", "they", "theyre", "it", "its", "this", "that", "thats", "there",
+        "theres", "my", "the", "oh", "wow", "yeah", "yes", "okay", "ok", "so", "and", "well", "no", "a", "an", "your", "his", "her", "our", "these", "those",
+        "look", "man", "bro", "damn", "god", "here", "hey", "hmm", "ah", "um", "uh",
+    ];
+    const WISH: &[&str] = &[
+        "want", "wants", "wanna", "need", "needs", "please", "should", "shall", "must", "can", "cant", "could", "would", "will", "told", "tell", "ask", "asked", "remind",
+        "remember", "id", "like", "wish", "hope", "wonder", "wondering", "help", "gotta", "have", "dont", "never", "didnt", "doesnt", "isnt", "not", "wrong", "stop",
+        "what", "whats", "why", "how", "when", "where", "who", "which", "if", "good", "night", "goodnight",
+    ];
+    // "I don't like this song. Next one."
+    const OF_A_SONG: &[&str] = &[
+        "i dont like this song", "i dont like this one", "i dont like it", "i dont like this", "i dont like that song", "i dont like that one", "i really dont like this song",
+        "i like this song", "i like this one", "i hate this song", "i hate this one", "not this one", "not this song", "not a good one",
+    ];
+    let w = words(text);
+    if has(OF_A_SONG, w.join(" ").as_str()) {
+        return true;
+    }
+    !is_question(text) && (1..=14).contains(&w.len()) && has(SAYS, &w[0]) && !w.iter().any(|x| has(WISH, x) || has(STARTS, x))
 }
 
 /// "Play Tere Liye by Mr. X. I'll be right back.": without the talk behind the song. "Play Blinding Lights. The Weeknd."
@@ -234,17 +325,29 @@ pub fn without_talk_after_a_song(text: &str) -> &str {
     }
 }
 
-/// What a request left out, so Mimir asks for it: "Open...", "search for something", "the volume by five percent".
+/// What a request left out, so Mimir asks for it: "Open...", "search for something", "the volume by five percent",
+/// "tube light".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Left {
     App,
     Search,
     VolumeBy(i32),
+    Light,
+    Fan,
+    /// "Turn it off", with nothing before it that could be meant
+    Switch(bool),
 }
 
 impl Left {
     pub fn of(text: &str) -> Option<Left> {
-        if crate::pc::opens_what(text) {
+        const LIGHT: &[&str] = &["light", "lights", "tubelight", "tube light", "the light", "the lights", "the tubelight", "the tube light", "my light", "my lights", "room light"];
+        const FAN: &[&str] = &["fan", "fans", "the fan", "my fan", "room fan", "ceiling fan", "the silent fan", "my silent fan"];
+        let said = words(text).join(" ");
+        if LIGHT.contains(&said.as_str()) {
+            Some(Left::Light)
+        } else if FAN.contains(&said.as_str()) || (said.starts_with("silent fan") && said.split(' ').count() == 2) {
+            Some(Left::Fan)
+        } else if crate::pc::opens_what(text) {
             Some(Left::App)
         } else if crate::pc::search_for_what(text) {
             Some(Left::Search)
@@ -258,6 +361,8 @@ impl Left {
             Left::App => "Open what, lad?".into(),
             Left::Search => "Search for what, lad?".into(),
             Left::VolumeBy(n) => format!("{} percent up or down, lad?", n),
+            Left::Light | Left::Fan => "On or off, lad?".into(),
+            Left::Switch(on) => format!("Turn what {}, lad?", if on { "on" } else { "off" }),
         }
     }
 
@@ -274,8 +379,20 @@ impl Left {
                 (false, true) => Some(format!("decrease the volume by {} percent", n)),
                 _ => None,
             },
-            Left::App if has(STARTS, &w[0]) => None,
+            Left::Light => match (any(&["on", "chalu", "jalao", "चालू", "जलाओ", "ऑन"]), any(&["off", "band", "bujhao", "बंद", "बुझाओ", "ऑफ"])) {
+                (true, false) => Some("turn on the light".into()),
+                (false, true) => Some("turn off the light".into()),
+                _ => None,
+            },
+            Left::Fan => match (any(&["on", "chalu", "चालू", "ऑन"]), any(&["off", "band", "बंद", "ऑफ"])) {
+                (true, false) => Some("turn on the fan".into()),
+                (false, true) => Some("turn off the fan".into()),
+                _ => None,
+            },
+            Left::App | Left::Switch(_) if has(STARTS, &w[0]) => None,
             Left::App => Some(format!("open {}", answer.trim())),
+            Left::Switch(on) => (w.len() <= 5 && !any(&["i", "you", "it", "is", "dont", "no", "not"]))
+                .then(|| format!("turn {} {}", if on { "on" } else { "off" }, answer.trim().trim_end_matches(['.', '!']))),
             Left::Search => {
                 let mut what = answer.trim().trim_end_matches(['.', '?', '!']);
                 for lead in ["search for ", "search ", "look up ", "for ", "google "] {
@@ -308,7 +425,8 @@ pub fn drop_greeting(text: &str) -> &str {
         i += 1;
     }
     let rest = parts.get(i).map_or(text, |p| &text[p.as_ptr() as usize - text.as_ptr() as usize..]);
-    let command = words(rest).first().is_some_and(|w| has(STARTS, w)) || crate::multi::starts_as_command(rest);
+    let command = words(rest).first().is_some_and(|w| has(STARTS, w)) || crate::multi::starts_as_command(rest)
+        || crate::basics::read(rest).is_some() || crate::facts::ask(rest, "").is_some();
     if greeted && i > 0 && command { rest } else { text }
 }
 
@@ -380,6 +498,45 @@ mod tests {
     }
 
     #[test]
+    fn orders_taken_back_and_remarks() {
+        for t in ["Turn off the lights. No. No, no, no.", "turn off the lights. No, please, no.", "Kill the lights, no, wait.", "Pause the music. Stop, stop."] {
+            assert!(taken_back(t), "{t}");
+        }
+        for t in ["Turn off the lights.", "No, turn off the lights.", "Turn off the lights. Thanks.", "Is it on? No."] {
+            assert!(!taken_back(t), "{t}");
+        }
+        for t in ["You are dead enough.", "I love this one.", "This song is so nice.", "Oh, the mic is still on."] {
+            assert!(is_remark(t), "{t}");
+        }
+        for t in ["Who sings this?", "I want some tea.", "You should call Sam.", "Remember that I was here.", "I can't see you.", "Is it?", "", "Good night.", "It's not working."] {
+            assert!(!is_remark(t), "{t}");
+        }
+        assert_eq!(parts("is it cold, is it wet"), ["is it cold,", "is it wet"]);
+        assert_eq!(parts("is it cold and also is it wet"), ["is it cold", "is it wet"]);
+        assert_eq!(parts("one thing"), ["one thing"]);
+    }
+
+    #[test]
+    fn what_is_left_out_of_a_switch() {
+        assert_eq!(Left::of("Tubelight."), Some(Left::Light));
+        assert_eq!(Left::of("Lights?"), Some(Left::Light));
+        assert_eq!(Left::Light.with("On.").as_deref(), Some("turn on the light"));
+        assert_eq!(Left::Light.with("off please").as_deref(), Some("turn off the light"));
+        assert_eq!(Left::Light.with("Both."), None);
+        assert_eq!(Left::of("Silent fan."), Some(Left::Fan));
+        assert_eq!(Left::of("Silent fanform."), Some(Left::Fan));
+        assert_eq!(Left::of("Silent fan speed"), None);
+        assert_eq!(Left::Fan.with("On, please.").as_deref(), Some("turn on the fan"));
+        assert_eq!(Left::Fan.with("Off.").as_deref(), Some("turn off the fan"));
+        assert_eq!(Left::Switch(false).with("The fan.").as_deref(), Some("turn off The fan"));
+        assert_eq!(Left::Switch(true).with("Play some music."), None);
+        assert_eq!(Left::Switch(true).with("I don't know."), None);
+        for t in ["Turn on the light.", "Light it up.", "The light is on."] {
+            assert_eq!(Left::of(t), None, "{t}");
+        }
+    }
+
+    #[test]
     fn a_name_in_front_is_the_wake_word() {
         for (t, want) in [
             ("Handyman, switch off the lights.", "switch off the lights."),
@@ -405,6 +562,7 @@ mod tests {
             ("It means it's time. Turn the light on.", "Turn the light on."),
             ("turn off the lights turn off the lights", "turn off the lights"),
             ("Why did the lights turn off? Turn it on.", "turn on the light"),
+            ("Why are the lights on? Please make them off.", "turn off the light"),
         ] {
             assert_eq!(command_inside(t).as_deref(), Some(want), "{t}");
         }
@@ -436,6 +594,47 @@ mod tests {
             "Goodnight. No!",
         ] {
             assert_eq!(command_inside(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_greeting_or_a_misheard_name_before_a_command() {
+        for (t, cmd) in [
+            ("Kang Karay? Turn on the tube light for 10 seconds.", "Turn on the tube light for 10 seconds."),
+            ("How is it going? Turn off the tube light.", "Turn off the tube light."),
+            ("Are you there? Pause the music.", "Pause the music."),
+            ("Hello! How are you? Turn on the light.", "Turn on the light."),
+            ("Turn off the light in five minutes. Good boy.", "Turn off the light in five minutes."),
+        ] {
+            assert_eq!(command_inside(t).as_deref(), Some(cmd), "{t}");
+        }
+        for t in ["What is that? Turn off the light.", "Who is he? Turn off the light.", "Turn on the light. The fan?", "Did it rain in the night? Turn off the light."] {
+            assert_eq!(command_inside(t), None, "{t}");
+        }
+        assert_eq!(greeted("How is it going? Turn off the tube light."), Some("Never better."));
+        assert_eq!(greeted("Good morning, turn on the light."), Some("Morning!"));
+        assert_eq!(greeted("Hey. Turn off the tube light."), None);
+        assert_eq!(greeting_first("Good morning. Turn on the light and pause the music."), Some((Some("Morning!"), "Turn on the light and pause the music.")));
+        assert_eq!(greeting_first("Are you listening? Stop."), Some((None, "Stop.")));
+        assert_eq!(greeting_first("Hey, what's up? Next song."), Some((Some("Not much."), "Next song.")));
+        for t in ["Good morning.", "How are you? I had a long day.", "What is that? Turn off the light.", "Turn off the light.", "Good night. Turn off the light.", "How are you? How is the weather?"] {
+            assert_eq!(greeting_first(t), None, "{t}");
+        }
+        assert_eq!(command_inside("Skip this song. Not a good one.").as_deref(), Some("Skip this song."));
+        assert_eq!(command_inside("Turn off the light. Not the light."), None);
+        for t in ["Uh, turn off the lights. No. No, no, no.", "Okay, um, turn off the lights. No, wait."] {
+            assert!(taken_back(t), "{t}");
+        }
+        assert!(!taken_back("Uh, turn off the lights."));
+    }
+
+    #[test]
+    fn one_order_said_again() {
+        for t in ["Good night. Good night.", "Goodnight, goodnight.", "Pause it. Pause it.", "Lights off. Lights off.", "next song next song"] {
+            assert!(one_order_again(t), "{t}");
+        }
+        for t in ["So true. So true. You must go.", "Baby, baby.", "You'll define. You'll define.", "Good night.", "Good night. Good night, my love.", ""] {
+            assert!(!one_order_again(t), "{t}");
         }
     }
 

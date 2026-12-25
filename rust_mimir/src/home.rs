@@ -1,4 +1,4 @@
-//! Lights and switches by name, straight to Home Assistant: "turn the tube light on",
+//! The light and the fan by name, straight to Home Assistant: "turn the tube light on",
 //! "please turn the tube light switch off", "lights off", and timed ones: "turn the tube light on and
 //! then after 5 seconds turn it off", "turn off the light in 10 minutes", "turn it on for 5 seconds".
 //! When the time is cut off ("turn the tube light off and turn it back on after"), Mimir does the first
@@ -7,8 +7,8 @@
 //! These never go to the chat model, which answers from a snapshot of the house that can be seconds
 //! old: on 9 Dec it said "it's on already" right after switching the tube light off, without switching
 //! anything. Timed ones never become a timer that rings and asks to be dismissed: the later steps run
-//! quietly in the background. Anything that is not plainly such a command ("is the light on?",
-//! "turn on the light and the fan") still goes to the chat model and its Home Assistant tool.
+//! quietly in the background. Anything that is not plainly such a command goes on to the other rules ("is the light on?"
+//! to facts.rs, "kill the lights" to basics.rs), and what none of them knows to the chat model.
 
 use crate::ha::HaClient;
 use crate::timer::format_duration_friendly;
@@ -32,15 +32,30 @@ pub const TUBELIGHT_CLOUD_ENTITY: &str = "switch.my_room_tubelight_switch_1";
 /// as long as the light is still the door's own. This button makes it the user's: the rule leaves it alone.
 pub const KEEP_LIGHT_BUTTON: &str = "input_button.keep_door_light_on";
 
-pub const VOICE_DEVICES: &[VoiceDevice] = &[VoiceDevice {
-    entity_id: TUBELIGHT_LOCAL_ENTITY,
-    name: "tube light",
-    aliases: &[
-        "tubelight", "tubelight switch", "tubelight switch 1", "tubelight switch one", "light", "lights",
-        "light switch", "room light", "room lights", "bedroom light", "bedroom lights", "main light",
-        "ceiling light",
-    ],
-}];
+/// The fan in the room, whatever Home Assistant calls it: the first `fan.` it has.
+pub const FAN: &str = "fan.";
+
+/// The light comes first: what only holds for the light looks at the first one.
+pub const VOICE_DEVICES: &[VoiceDevice] = &[
+    VoiceDevice {
+        entity_id: TUBELIGHT_LOCAL_ENTITY,
+        name: "tube light",
+        aliases: &[
+            "tubelight", "tubelight switch", "tubelight switch 1", "tubelight switch one", "light", "lights",
+            "light switch", "room light", "room lights", "bedroom light", "bedroom lights", "main light",
+            "ceiling light",
+        ],
+    },
+    VoiceDevice {
+        entity_id: FAN,
+        name: "fan",
+        aliases: &[
+            "fan", "fans", "silent fan", "silent fans", "room fan", "room fans", "bedroom fan", "ceiling fan", "table fan",
+            // the silent fan as speech-to-text heard it
+            "silent pants", "silent fanform", "silent fan form", "silent fence", "silent phone fan",
+        ],
+    },
+];
 
 /// What to do with one device: (seconds after the step before, on?) in order. A first step at
 /// 0 seconds happens right away.
@@ -68,7 +83,8 @@ const TRAILING: &[&str] = &[
     "please", "for me", "now", "right now", "again", "quickly", "already", "too", "as well", "lad", "mate",
     "bro", "brother", "buddy", "dude", "man", "son", "mimir", "thanks", "thank you", "will you", "would you",
     "could you", "can you", "ok", "okay", "in my room", "in the room", "in here", "or so", "quick", "real quick",
-    "really quick", "fast", "real fast", "more", "longer",
+    "really quick", "fast", "real fast", "more", "longer", "for a while", "for a bit", "for now", "for some time", "for a moment",
+    "until i say stop", "until i say so", "until i tell you", "until further notice", "till i say stop", "till i say so", "till i tell you",
 ];
 
 /// Words between the steps of one request: "turn it on and then after 5 seconds turn it off".
@@ -82,8 +98,8 @@ const DETERMINERS: &[&str] = &["the", "my", "that", "this", "our", "all"];
 const DELAY_WORDS: &[&str] = &["after", "in", "within"];
 /// Sounds that carry nothing, dropped wherever they are: "turn off the uh tube light".
 const HESITATIONS: &[&str] = &["uh", "uhh", "uhm", "um", "umm", "er", "erm", "hmm", "ah", "eh"];
-/// Said before a time without changing it: "after about 10 minutes", "in like five seconds".
-const HEDGES: &[&str] = &["about", "around", "roughly", "approximately", "like", "just", "maybe", "exactly"];
+/// Said before a time without changing it: "after about 10 minutes", "in like five seconds", "for the next 3 minutes".
+const HEDGES: &[&str] = &["about", "around", "roughly", "approximately", "like", "just", "maybe", "exactly", "the next", "next", "lets say", "say"];
 /// The wait of a step whose time was cut off: "turn it back on after".
 const ASK: u64 = u64::MAX;
 /// How a question starts: "is the light on?", "did you turn it off?".
@@ -139,14 +155,23 @@ pub fn detect_device_plan(text: &str, it: Option<&'static VoiceDevice>) -> Optio
 /// it does not sound cut off ("turn off the light and").
 pub fn switches_now(text: &str) -> bool {
     let t = text.trim();
-    let last = t.trim_end_matches(|c: char| !c.is_alphanumeric()).rsplit(' ').next().unwrap_or("").to_lowercase();
-    const GOES_ON: &[&str] = &["and", "then", "after", "for", "in", "at", "but", "or", "when", "if", "until", "till", "the", "a"];
-    if t.ends_with(['\u{2026}', ',', '-']) || t.ends_with("...") || GOES_ON.contains(&last.as_str()) {
+    if sounds_cut_off(t) {
         return false;
     }
     detect_device_plan(t, None)
         .or_else(|| crate::speech::heard_light_command(t).and_then(|meant| detect_device_plan(meant, None)))
         .is_some_and(|p| p.then.is_none() && matches!(p.steps.as_slice(), [(0, _)]))
+}
+
+/// The whole of `text` is for one device, now or with a time in it: "turn on the tube light for ten seconds".
+pub fn is_for_a_device(text: &str) -> bool {
+    !sounds_cut_off(text.trim()) && detect_device_plan(text, None).is_some_and(|p| p.then.is_none())
+}
+
+fn sounds_cut_off(t: &str) -> bool {
+    const GOES_ON: &[&str] = &["and", "then", "after", "for", "in", "at", "but", "or", "when", "if", "until", "till", "the", "a"];
+    let last = t.trim_end_matches(|c: char| !c.is_alphanumeric()).rsplit(' ').next().unwrap_or("").to_lowercase();
+    t.ends_with(['\u{2026}', ',', '-']) || t.ends_with("...") || GOES_ON.contains(&last.as_str())
 }
 
 fn plan_of(parts: Vec<Part>, it: Option<&'static VoiceDevice>) -> Option<DevicePlan> {
@@ -254,7 +279,7 @@ pub fn claims_a_switch(request: &str, reply: &str) -> bool {
         let pw: Vec<&str> = phrase.split(' ').collect();
         said.windows(pw.len()).any(|win| win.iter().zip(&pw).all(|(a, b)| a == b))
     };
-    let names_a_light = VOICE_DEVICES.iter().any(|d| d.aliases.iter().any(|a| has(a)));
+    let names_a_light = VOICE_DEVICES[0].aliases.iter().any(|a| has(a));
     let negated = ["not", "didnt", "couldnt", "cant", "cannot", "wont", "unable", "failed", "sorry", "dont", "isnt"]
         .iter()
         .any(|w| has(w));
@@ -555,8 +580,9 @@ pub fn call_service_with_fallback(
 /// Switch `dev` right away. Err is what to tell the user when that did not happen.
 fn switch_now(ha: &HaClient, dev: &VoiceDevice, on: bool) -> Result<(), String> {
     let (service, word) = if on { ("turn_on", "on") } else { ("turn_off", "off") };
-    let domain = dev.entity_id.split('.').next().unwrap_or("switch");
-    match switch_with_fallback_inner(ha, domain, service, dev.entity_id, None).0 {
+    let entity = entity_of(ha, dev).ok_or_else(|| NO_FAN.to_string())?;
+    let domain = entity.split('.').next().unwrap_or("switch");
+    match switch_with_fallback_inner(ha, domain, service, &entity, None).0 {
         Ok(_) => Ok(()),
         Err(SwitchFailure::Offline) => Err(format!(
             "The {}'s switch is offline right now, lad, so I can't turn it {}. It has no power or no Wi-Fi.",
@@ -681,7 +707,220 @@ pub fn drop_waiting_steps(entity_id: &str) {
 
 /// The device behind an entity, also when that is its backup.
 pub fn voice_device(entity_id: &str) -> Option<&'static VoiceDevice> {
-    VOICE_DEVICES.iter().find(|d| d.entity_id == entity_id || fallback_entity_for(d.entity_id) == Some(entity_id))
+    VOICE_DEVICES.iter().find(|d| {
+        d.entity_id == entity_id || fallback_entity_for(d.entity_id) == Some(entity_id) || (d.entity_id == FAN && entity_id.starts_with(FAN))
+    })
+}
+
+const NO_FAN: &str = "I don't see a fan in Home Assistant, lad.";
+
+/// What a device is called in Home Assistant: the fan is looked up in what is known of the house.
+pub fn entity_of(ha: &HaClient, dev: &VoiceDevice) -> Option<String> {
+    if dev.entity_id == FAN { first_fan(&ha.known_summary()) } else { Some(dev.entity_id.to_string()) }
+}
+
+/// Whether the light or the fan is on right now; None when Home Assistant does not say.
+pub fn state_of(ha: &HaClient, dev: &VoiceDevice) -> Option<bool> {
+    let entity = entity_of(ha, dev)?;
+    let mut state = ha.get_state(&entity);
+    let gone = match &state {
+        Ok(s) => matches!(s.as_str(), "unavailable" | "unknown"),
+        Err(e) => e.contains("404"),
+    };
+    if let Some(backup) = fallback_entity_for(&entity).filter(|_| gone) {
+        state = ha.get_state(backup);
+    }
+    match state.as_deref() {
+        Ok("on") => Some(true),
+        Ok("off") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the fan is on, and its speed in percent.
+pub fn fan_now(ha: &HaClient) -> Option<(bool, i64)> {
+    ha.get_percentage(&entity_of(ha, &VOICE_DEVICES[1])?).ok()
+}
+
+/// "- fan.bedroom (Bedroom Fan): off, pct=50" -> "fan.bedroom"
+fn first_fan(summary: &str) -> Option<String> {
+    let id = summary.lines().find_map(|l| l.trim_start().strip_prefix("- ").filter(|l| l.starts_with(FAN)))?;
+    id.split([' ', ':']).next().filter(|id| id.len() > FAN.len()).map(str::to_string)
+}
+
+/// How fast the fan is to turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speed {
+    /// Percent
+    To(i64),
+    By(i64),
+}
+
+/// "Set the fan to 50 percent", "fan speed 80", "make the fan slower", "full speed fan". All of the words have to be about
+/// that; "fan speed" alone asks for it.
+pub fn fan_speed(w: &[&str]) -> Option<Speed> {
+    const FILL: &[&str] = &[
+        "set", "put", "turn", "make", "run", "keep", "get", "bring", "change", "adjust", "the", "my", "silent", "room", "bedroom", "ceiling", "fan", "fans", "speed",
+        "to", "at", "on", "of", "it", "a", "bit", "little", "power", "with", "in", "percent", "level", "go", "spin", "more", "by",
+    ];
+    const FULL: &[&str] = &["full", "max", "maximum", "highest", "fullest"];
+    const FASTER: &[&str] = &["faster", "up", "increase", "raise", "stronger", "quicker", "higher"];
+    const SLOWER: &[&str] = &["slower", "down", "decrease", "lower", "reduce", "slow", "weaker", "gentler", "quieter"];
+    const NAMED: &[(&str, i64)] = &[("low", 25), ("lowest", 10), ("minimum", 10), ("min", 10), ("half", 50), ("medium", 50), ("mid", 50), ("middle", 50), ("high", 75)];
+    if !w.iter().any(|x| matches!(*x, "fan" | "fans")) || w.len() < 2 {
+        return None;
+    }
+    let (mut to, mut full, mut dir) = (None, false, 0i64);
+    let mut i = 0;
+    while i < w.len() {
+        let x = w[i];
+        // "speed up" and "slow down" say one thing
+        if (x == "speed" && w.get(i + 1) == Some(&"up")) || (x == "slow" && w.get(i + 1) == Some(&"down")) {
+            dir += if x == "speed" { 1 } else { -1 };
+            i += 2;
+            continue;
+        }
+        let owned: Vec<String> = w[i..].iter().map(|s| s.to_string()).collect();
+        if let Some((n, k)) = read_number(&owned).filter(|_| !matches!(x, "a" | "an" | "another")) {
+            if to.is_some() {
+                return None;
+            }
+            let percent = w.get(i + k) == Some(&"percent");
+            to = Some((n as i64, percent));
+            i += k;
+            continue;
+        }
+        if let Some((_, n)) = NAMED.iter().find(|(name, _)| *name == x) {
+            to = Some((*n, true));
+        } else if FULL.contains(&x) {
+            full = true;
+        } else if FASTER.contains(&x) {
+            dir += 1;
+        } else if SLOWER.contains(&x) {
+            dir -= 1;
+        } else if !FILL.contains(&x) {
+            return None;
+        }
+        i += 1;
+    }
+    match (to, full, dir) {
+        (None, true, _) => Some(Speed::To(100)),
+        // "increase the fan by 20 percent", and "turn the fan up to 60"
+        (Some((n, true)), false, d) if d != 0 && w.contains(&"by") => Some(Speed::By(n * d.signum())),
+        // "set the fan to 3" is a level, and how many there are is not known here
+        (Some((n, percent)), false, _) if n <= 100 && (percent || n >= 10) => Some(Speed::To(n)),
+        (None, false, d) if d != 0 => Some(Speed::By(20 * d.signum())),
+        _ => None,
+    }
+}
+
+/// Sets the fan's speed: what to say, and whether it only stands still ("faster" with the fan off).
+pub fn set_fan_speed(ha: &HaClient, speed: Speed) -> (String, bool) {
+    let Some(entity) = entity_of(ha, &VOICE_DEVICES[1]) else { return (NO_FAN.into(), false) };
+    let to = match speed {
+        Speed::To(n) => n,
+        Speed::By(d) => match ha.get_percentage(&entity) {
+            Ok((on, now)) if on && now > 0 => (now + d).clamp(10, 100),
+            Ok(_) if d > 0 => return ("The fan's off, lad.".into(), true),
+            Ok(_) => return ("The fan's off already, lad.".into(), false),
+            Err(_) => return ("I can't reach the fan right now, lad.".into(), false),
+        },
+    };
+    match switch_with_fallback_inner(ha, "fan", "set_percentage", &entity, Some(&serde_json::json!({ "percentage": to }))).0 {
+        Ok(_) if to == 0 => ("Fan's off, lad.".into(), false),
+        Ok(_) if to == 100 => ("Fan's at full speed, lad.".into(), false),
+        Ok(_) => (format!("Fan's at {} percent, lad.", to), false),
+        Err(SwitchFailure::Offline) => ("The fan is offline right now, lad. It has no power or no Wi-Fi.".into(), false),
+        Err(_) if ha.refuses_token() => ("Home Assistant doesn't accept my login any more, lad, so I couldn't set the fan.".into(), false),
+        Err(_) => ("I couldn't set the fan, lad. Home Assistant didn't take it.".into(), false),
+    }
+}
+
+/// "Turn on door light all day": a switch by the name it has in Home Assistant. Its entity, its name, on or off.
+pub fn named_switch(w: &[&str], summary: &str) -> Option<(String, String, bool)> {
+    let (on, said) = match w {
+        ["turn" | "switch" | "put", p @ ("on" | "off"), name @ ..] => (*p == "on", name),
+        ["enable" | "activate" | "start", name @ ..] => (true, name),
+        ["disable" | "deactivate", name @ ..] => (false, name),
+        ["turn" | "switch" | "put", name @ .., p @ ("on" | "off")] => (*p == "on", name),
+        [name @ .., p @ ("on" | "off")] => (*p == "on", name),
+        _ => return None,
+    };
+    let said = if let ["the" | "my", r @ ..] = said { r } else { said };
+    let bare = if let [r @ .., "mode" | "switch"] = said { r } else { said };
+    if bare.len() < 2 || bare.len() > 8 {
+        return None;
+    }
+    let mut found: Vec<(u8, String, String)> = Vec::new();
+    for line in summary.lines() {
+        let Some((id, rest)) = line.trim_start().strip_prefix("- ").and_then(|l| l.split_once(" (")) else { continue };
+        if !["switch.", "input_boolean.", "light."].iter().any(|k| id.starts_with(k)) || voice_device(id).is_some() {
+            continue;
+        }
+        let Some((name, _)) = rest.rsplit_once("): ") else { continue };
+        let words: Vec<String> = crate::basics::words(name);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        for s in [said, bare] {
+            let same = s.iter().zip(&words).filter(|(a, b)| a == b).count();
+            let fit = if s == &words[..] {
+                0
+            } else if s.len() == words.len() && s.len() >= 4 && same + 1 == s.len() {
+                1 // "low light all day" was "door light all day"
+            } else if s.len() >= 2 && words.len() > s.len() && words.ends_with(s) {
+                2 // "full speed override" of the "Silent Fan Full Speed Override"
+            } else {
+                continue;
+            };
+            found.push((fit, id.to_string(), name.to_string()));
+        }
+    }
+    let best = found.iter().map(|f| f.0).min()?;
+    found.retain(|f| f.0 == best);
+    found.dedup();
+    match &found[..] {
+        [(_, id, name)] => Some((id.clone(), name.clone(), on)),
+        _ => None,
+    }
+}
+
+/// Switches it: what to say.
+pub fn switch_named(ha: &HaClient, entity: &str, name: &str, on: bool) -> String {
+    let domain = entity.split('.').next().unwrap_or("switch");
+    match switch_with_fallback_inner(ha, domain, if on { "turn_on" } else { "turn_off" }, entity, None).0 {
+        Ok(_) => format!("{} is {}, lad.", name, on_off(on)),
+        Err(SwitchFailure::Offline) => format!("{} is offline right now, lad, so I can't turn it {}.", name, on_off(on)),
+        Err(_) if ha.refuses_token() => "Home Assistant doesn't accept my login any more, lad, so nothing was switched.".into(),
+        Err(_) => format!("I couldn't turn {} {}, lad. Home Assistant didn't take it.", name, on_off(on)),
+    }
+}
+
+/// "Turn on the light at 7 pm", "at 7 turn the light off": the device, on or off, and the time. `now`: seconds of the day.
+fn clock_plan(text: &str, now: u32) -> Option<(&'static VoiceDevice, bool, u32, u32, u64)> {
+    let low = text.to_lowercase().replace("p.m.", "pm").replace("a.m.", "am").replace("p.m", "pm").replace("a.m", "am");
+    let cleaned: String = low.chars().map(|c| if c.is_ascii_alphanumeric() || c == ':' { c } else { ' ' }).collect();
+    let w: Vec<&str> = cleaned.split_whitespace().collect();
+    let at = w.iter().enumerate().find_map(|(i, x)| (*x == "at").then(|| crate::timer::spoken_clock(&w[i + 1..]).map(|(c, k)| (i, c, k))).flatten())?;
+    let (i, clock, k) = at;
+    let rest = [&w[..i], &w[i + 1 + k..]].concat().join(" ");
+    let plan = detect_device_plan(&rest, None).filter(|p| p.then.is_none())?;
+    let [(0, on)] = plan.steps[..] else { return None };
+    let (hh, mm, wait) = clock.next_from(now);
+    Some((plan.device, on, hh, mm, wait))
+}
+
+/// The same, carried out: what to say, and the device.
+pub fn at_a_clock_time(ha: &HaClient, text: &str) -> Option<(String, &'static VoiceDevice)> {
+    let now = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + 19800) % 86400;
+    let (device, on, hh, mm, wait) = clock_plan(text, now as u32)?;
+    let clock = crate::ha::format_clock_12h(hh, mm);
+    if wait > MAX_WAIT_SECS {
+        return Some((format!("{} is more than 12 hours away, lad, and I don't keep a switch in mind for longer than that.", clock), device));
+    }
+    let (reply, done) = run_device_plan(ha, DevicePlan { device, steps: vec![(wait.max(1), on)], then: None });
+    if !done {
+        return Some((reply, device));
+    }
+    Some((format!("Right, lad. At {} the {} goes {}, if the PC is still on by then.", clock, device.name, on_off(on)), device))
 }
 
 fn is_current(entity: &str, id: u64) -> bool {
@@ -807,6 +1046,7 @@ fn confirmation(name: &str, on: bool) -> String {
         (true, _) => format!("There you go, lad, {}'s on.", name),
         (false, 0) => format!("{}'s off, lad.", capitalized(name)),
         (false, 1) => format!("Done, {}'s off.", name),
+        (false, _) if name == "fan" => "There you go, lad, fan's off.".into(),
         (false, _) => format!("Lights out, lad. {}'s off.", capitalized(name)),
     }
 }
@@ -870,7 +1110,13 @@ fn with_durations(words: &[String]) -> Vec<Tok> {
     let mut i = 0;
     while i < words.len() {
         // "about 10 minutes", "like five seconds"
-        let hedge = usize::from(HEDGES.contains(&words[i].as_str()) && read_duration(&words[i + 1..]).is_some());
+        let hedge = HEDGES
+            .iter()
+            .map(|h| h.split(' '))
+            .filter(|h| h.clone().zip(&words[i..]).filter(|(a, b)| a == b).count() == h.clone().count())
+            .map(Iterator::count)
+            .find(|n| read_duration(&words[i + n..]).is_some())
+            .unwrap_or(0);
         if let Some((secs, used)) = read_duration(&words[i + hedge..]) {
             out.push(Tok::Dur(secs));
             i += hedge + used;
@@ -924,7 +1170,7 @@ pub fn first_length(text: &str) -> Option<u64> {
 
 /// A spoken duration at the start of `w`, in seconds, and how many words it took: "5 seconds",
 /// "an hour", "half an hour", "1 hour 30 minutes", "2 minutes and 30 seconds", "twenty five seconds".
-fn read_duration(w: &[String]) -> Option<(u64, usize)> {
+pub(crate) fn read_duration(w: &[String]) -> Option<(u64, usize)> {
     let mut total: u64 = 0;
     let mut used = 0;
     while let Some((secs, k)) = read_length(&w[used..]) {
@@ -1170,7 +1416,8 @@ fn parse_command(w: &[&str]) -> Option<(Target, bool)> {
         return particle(p).map(|on| (Target::It, on));
     }
     let (first, rest) = w.split_first()?;
-    if KEEP_VERBS.contains(first) {
+    // "make the light on"
+    if KEEP_VERBS.contains(first) || *first == "make" {
         let (p, obj) = rest.split_last()?;
         return Some((target(obj)?, particle(p)?));
     }
@@ -1210,7 +1457,7 @@ fn particle(w: &str) -> Option<bool> {
 
 /// The device named by `words` ("the tubelight switch", "my room light"), or "it".
 fn target(words: &[&str]) -> Option<Target> {
-    if words == ["it"] {
+    if words == ["it"] || words == ["them"] {
         return Some(Target::It);
     }
     let start = words.iter().take_while(|w| DETERMINERS.contains(w)).count();
@@ -1276,6 +1523,94 @@ pub mod tests {
         }
         for t in ["and a half", "half", "a half of it", "more seconds", "three", "version 1.5 of it"] {
             assert_eq!(first_length(t), None, "{}", t);
+        }
+    }
+
+    #[test]
+    fn lengths_with_words_around_them() {
+        for (said, secs) in [
+            ("Turn on the tube light for the next three minutes.", 180),
+            ("Turn on the tube light for, let's say, 70 seconds.", 70),
+            ("Turn on the light for like 5 minutes.", 300),
+        ] {
+            assert_eq!(plan(said), Some(vec![(0, true), (secs, false)]), "{}", said);
+        }
+        for s in ["Turn on the light for a while.", "Turn on the light until I say stop.", "Keep the light on for now, turn on the light."] {
+            if let Some(steps) = plan(s) {
+                assert_eq!(steps, vec![(0, true)], "{}", s);
+            }
+        }
+        assert_eq!(plan("Turn on the light until I say stop."), Some(vec![(0, true)]));
+    }
+
+    const HOUSE: &str = "Controllable devices:\n- fan.bedroom (Bedroom Fan): off, pct=50\n- input_boolean.porch (Porch light all day): off\n\
+        - switch.bedroom_full (Bedroom Fan Full Speed Override): off\n- switch.pump (Water Pump): on\n- sensor.power (Power Draw On): 40";
+
+    #[test]
+    fn the_fan_is_a_device_of_its_own() {
+        for (s, on) in [("Turn on the fan.", true), ("Okay, turn on silent fans.", true), ("Can you turn on the silent pants?", true), ("Fan off.", false), ("switch the fan off", false)] {
+            let p = detect_device_plan(s, None).unwrap_or_else(|| panic!("{s}"));
+            assert_eq!((p.device.entity_id, p.steps), (FAN, vec![(0, on)]), "{}", s);
+        }
+        let p = detect_device_plan("Turn on the fan for 10 minutes.", None).unwrap();
+        assert_eq!((p.device.name, p.steps), ("fan", vec![(0, true), (600, false)]));
+        assert_eq!(first_fan(HOUSE).as_deref(), Some("fan.bedroom"));
+        assert_eq!(first_fan("- switch.pump (Water Pump): on"), None);
+        for s in ["I'm a big fan.", "Turn on the fan club song.", "The fan is loud.", "silent pants"] {
+            assert!(detect_device_plan(s, None).is_none(), "{}", s);
+        }
+    }
+
+    #[test]
+    fn how_fast_the_fan_turns() {
+        let f = |s: &str| {
+            let w = crate::basics::core(s);
+            fan_speed(&w.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for (s, want) in [
+            ("Set the fan to 50 percent.", Speed::To(50)),
+            ("fan speed 80", Speed::To(80)),
+            ("Set the fan speed to thirty percent.", Speed::To(30)),
+            ("Full speed fan.", Speed::To(100)),
+            ("Put the fan on low.", Speed::To(25)),
+            ("Make the fan faster.", Speed::By(20)),
+            ("Slow down the fan.", Speed::By(-20)),
+            ("Speed up the fan a bit.", Speed::By(20)),
+            ("Increase the fan by 30 percent.", Speed::By(30)),
+            ("Turn the fan down.", Speed::By(-20)),
+        ] {
+            assert_eq!(f(s), Some(want), "{}", s);
+        }
+        for s in ["fan speed", "the fan", "Turn on the fan.", "What is the fan speed?", "Set the fan to 3.", "Speed up.", "fan of the year 2020", "fan at 150 percent"] {
+            assert_eq!(f(s), None, "{}", s);
+        }
+    }
+
+    #[test]
+    fn switches_by_the_name_they_have() {
+        let n = |s: &str| {
+            let w = crate::basics::core(s);
+            named_switch(&w.iter().map(String::as_str).collect::<Vec<_>>(), HOUSE).map(|(id, _, on)| (id, on))
+        };
+        let is = |id: &str, on: bool| Some((id.to_string(), on));
+        assert_eq!(n("Turn on porch light all day."), is("input_boolean.porch", true));
+        assert_eq!(n("Turn off the torch light all day mode."), is("input_boolean.porch", false));
+        assert_eq!(n("Turn on bedroom fan full speed override."), is("switch.bedroom_full", true));
+        assert_eq!(n("Turn on full speed override."), is("switch.bedroom_full", true));
+        assert_eq!(n("switch the water pump off"), is("switch.pump", false));
+        for s in ["Turn on the pump song.", "Turn off the tube light.", "Turn on power draw on.", "Water pump.", "Turn on the TV.", "water the plants"] {
+            assert_eq!(n(s), None, "{}", s);
+        }
+    }
+
+    #[test]
+    fn the_light_at_a_time_of_the_clock() {
+        let at = |s: &str, h: u32, m: u32| clock_plan(s, h * 3600 + m * 60).map(|(d, on, hh, mm, wait)| (d.name, on, hh, mm, wait));
+        assert_eq!(at("Turn off the light at 11:30.", 21, 0), Some(("tube light", false, 23, 30, 9000)));
+        assert_eq!(at("Turn on the light at 7 pm.", 18, 0), Some(("tube light", true, 19, 0, 3600)));
+        assert_eq!(at("At 7 a.m. turn on the fan.", 6, 59), Some(("fan", true, 7, 0, 60)));
+        for s in ["Turn off the light in 10 minutes.", "Look at the light at 7.", "Turn on the light.", "Meet me at 7."] {
+            assert_eq!(at(s, 12, 0), None, "{}", s);
         }
     }
 
@@ -1599,6 +1934,7 @@ pub mod tests {
             "Don't turn on the tube light.",
             "Can you not turn off the tube light",
             "Turn it back on",
+            // two devices are two orders: basics.rs
             "Turn on the tube light and the fan.",
             "Turn on the tube light and off the fan",
             "Turn on the night light.",
@@ -1619,7 +1955,8 @@ pub mod tests {
             "remind me to turn off the tube light in 10 minutes",
             "Set a timer for 5 minutes.",
             "Shut on the light",
-            "Turn on the fan.",
+            "Turn on the fan club.",
+            "Turn on the fan heater.",
             "Turn the volume up.",
             "Turn on advanced mode.",
             "turn on",
@@ -1888,6 +2225,7 @@ pub mod tests {
 
     #[test]
     fn an_offline_switch_is_reported_not_claimed() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (url, server) = fake_ha("unavailable", 1500);
         let ha = HaClient::new(url, "test-token".into());
         let (reply, done) =
@@ -1900,6 +2238,7 @@ pub mod tests {
 
     #[test]
     fn home_assistant_down_is_not_claimed_either() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         // nothing listens on this port
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let ha = HaClient::new(format!("http://127.0.0.1:{}", port), "test-token".into());

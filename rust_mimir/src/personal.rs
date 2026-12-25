@@ -26,6 +26,9 @@ pub struct Personal {
     pub phone_entity: String,
     /// The sensors the chat model gets to see.
     pub sensors: Vec<String>,
+    /// Pages of the house by the name they are asked for: "immich" and its address.
+    #[serde(default)]
+    pub sites: std::collections::BTreeMap<String, String>,
 }
 
 /// The folder with `.env` and `personal.json`: next to the program, else the repository it was built from.

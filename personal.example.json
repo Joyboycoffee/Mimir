@@ -15,5 +15,9 @@
     "binary_sensor.door",
     "sensor.my_phone_battery_level",
     "sensor.my_phone_battery_state"
-  ]
+  ],
+  "sites": {
+    "Immich": "http://192.0.2.10:2283",
+    "Jellyfin": "http://localhost:8096"
+  }
 }

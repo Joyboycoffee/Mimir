@@ -194,7 +194,9 @@ impl TimerManager {
         self.timers.push(timer.clone());
         self.save();
 
-        let confirmation = if repeat_daily {
+        let confirmation = if clean_label == ALARM {
+            format!("Alarm set for {}{}, lad.", target_str, if repeat_daily { " every day" } else { "" })
+        } else if repeat_daily {
             format!("Daily reminder set for {} every day: {}.", target_str, clean_label)
         } else {
             format!("Reminder set for {}: {}.", target_str, clean_label)
@@ -562,6 +564,29 @@ pub fn parse_timer_intent(text: &str) -> Option<TimerIntent> {
         "list reminders",
         "my reminders",
         "remaining time on timer",
+        "how long is left on",
+        "how long left on",
+        "what timers do i have",
+        "which timers",
+        "do i have a timer",
+        "do i have any reminders",
+        "do i have reminders",
+        "any reminders",
+        "any timers",
+        "what reminders",
+        "show my timers",
+        "show the timers",
+        "is the timer running",
+        "is my timer running",
+        "is there a timer",
+        "how long until the timer",
+        "how long till the timer",
+        "when does the timer",
+        "when does my timer",
+        "when is my alarm",
+        "when is the alarm",
+        "what alarms",
+        "any alarms",
     ];
     if status_cues.iter().any(|c| padded.contains(c)) {
         return Some(TimerIntent::StatusQuery);
@@ -574,6 +599,8 @@ pub fn parse_timer_intent(text: &str) -> Option<TimerIntent> {
         || padded.contains(" every evening ")
         || padded.contains(" every night ")
         || padded.contains(" daily ");
+    // "wake me up at 7": an alarm; "wake me up in ten minutes" stays a countdown
+    let alarm = padded.contains(" alarm ") || padded.contains(" wake me ");
     let is_reminder = padded.contains(" remind ")
         || padded.contains(" reminder ")
         || padded.contains(" tell me ")
@@ -581,7 +608,7 @@ pub fn parse_timer_intent(text: &str) -> Option<TimerIntent> {
         || repeat_daily;
     let is_timer = padded.contains(" timer ") || padded.contains(" alarm ") || padded.contains(" countdown ");
 
-    if !is_reminder && !is_timer {
+    if !is_reminder && !is_timer && !(alarm && alarm_clock(&norm).is_some()) {
         if !padded.contains(" minute") && !padded.contains(" second") && !padded.contains(" hour") {
             return None;
         }
@@ -602,11 +629,12 @@ pub fn parse_timer_intent(text: &str) -> Option<TimerIntent> {
     }
 
     // Check clock-time reminder first (e.g. "at 8 am", "at 8:30 pm") when not explicitly a relative duration ("in 5 minutes")
-    let has_clock = parse_clock_time_hh_mm(&norm);
-    if (is_reminder || padded.contains(" alarm ")) && !padded.contains(" calendar") && !padded.contains(" schedule") {
+    let has_clock = parse_clock_time_hh_mm(&norm).or_else(|| if alarm { alarm_clock(&norm) } else { None });
+    if (is_reminder || alarm) && !padded.contains(" calendar") && !padded.contains(" schedule") {
         if let Some((hh, mm)) = has_clock {
             let tomorrow_forced = padded.contains(" tomorrow ");
-            let label = extract_scheduled_label(&norm);
+            let says_why = [" that ", " to ", " about "].iter().any(|c| padded.contains(c));
+            let label = if alarm && !says_why { ALARM.to_string() } else { extract_scheduled_label(&norm) };
             return Some(TimerIntent::SetScheduled {
                 hh,
                 mm,
@@ -634,6 +662,103 @@ pub fn parse_timer_intent(text: &str) -> Option<TimerIntent> {
         label,
         is_reminder,
     })
+}
+
+/// The name of an alarm that has none.
+pub const ALARM: &str = "your alarm";
+
+/// "Set an alarm for 7", "wake me up at half past six": without am or pm the next time the clock says so.
+fn alarm_clock(norm: &str) -> Option<(u32, u32)> {
+    let w: Vec<&str> = norm.split(' ').collect();
+    let clock = w.iter().enumerate().find_map(|(i, x)| matches!(*x, "at" | "for" | "to" | "by").then(|| spoken_clock(&w[i + 1..])).flatten())?.0;
+    let now = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + 19800) % 86400;
+    let (hh, mm, _) = clock.next_from(now as u32);
+    Some((hh, mm))
+}
+
+/// A time of the clock as it is said. `exact`: morning or evening is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub hh: u32,
+    pub mm: u32,
+    pub exact: bool,
+}
+
+impl Clock {
+    /// When the clock says so next: hour, minute, and the seconds until then. `now`: seconds of the day.
+    pub fn next_from(self, now: u32) -> (u32, u32, u64) {
+        let hours = if self.exact { vec![self.hh] } else { vec![self.hh % 12, self.hh % 12 + 12] };
+        let wait = |hh: u32| match (hh * 3600 + self.mm * 60 + 86400 - now) % 86400 {
+            0 => 86400,
+            s => s,
+        };
+        let hh = hours.into_iter().min_by_key(|h| wait(*h)).unwrap_or(self.hh);
+        (hh, self.mm, wait(hh) as u64)
+    }
+}
+
+/// The time at the start of `w`, and how many words it took: "7", "7:30", "7 pm", "seven thirty", "half past 6", "8 in the
+/// evening". Lowercase words, "p.m." as "pm". None for "7 minutes" and the like.
+pub fn spoken_clock(w: &[&str]) -> Option<(Clock, usize)> {
+    match w {
+        ["noon", ..] => return Some((Clock { hh: 12, mm: 0, exact: true }, 1)),
+        ["midnight", ..] => return Some((Clock { hh: 0, mm: 0, exact: true }, 1)),
+        [part @ ("half" | "quarter"), side @ ("past" | "to"), rest @ ..] => {
+            let (c, k) = spoken_clock(rest)?;
+            let mm = if *part == "half" { 30 } else { 15 };
+            if c.mm != 0 || (*part == "half" && *side == "to") {
+                return None;
+            }
+            let (hh, mm) = if *side == "past" { (c.hh, mm) } else { ((c.hh + 23) % 24, 60 - mm) };
+            return Some((Clock { hh, mm, exact: c.exact }, k + 2));
+        }
+        _ => {}
+    }
+    let first = *w.first()?;
+    let glued = [("am", false), ("pm", true)].into_iter().find_map(|(s, pm)| first.strip_suffix(s).filter(|n| n.starts_with(|c: char| c.is_ascii_digit())).map(|n| (n, pm)));
+    let (num, mut pm) = glued.map_or((first, None), |(n, pm)| (n, Some(pm)));
+    let at = |i: usize| w.get(i).copied().unwrap_or("");
+    let mut k = 1;
+    let (mut hh, mut mm) = match num.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
+        None if matches!(num, "a" | "an") => return None,
+        None => (u32::try_from(word_to_num(num)?).ok()?, 0),
+    };
+    // "7 30", "seven thirty"
+    if !num.contains(':') && pm.is_none() {
+        if let Some(m) = word_to_num(at(1)).filter(|m| (10..60).contains(m) && !matches!(at(1), "a" | "an")) {
+            mm = m as u32;
+            k = 2;
+        }
+    }
+    const NO_CLOCK: &[&str] = &["percent", "degrees", "times", "days", "day", "weeks", "week", "more", "minute", "minutes", "min", "mins", "second", "seconds", "sec", "secs", "hour", "hours", "hr", "hrs"];
+    if NO_CLOCK.contains(&at(k)) || hh > 23 || mm > 59 {
+        return None;
+    }
+    if at(k) == "oclock" {
+        k += 1;
+    } else if at(k) == "o" && at(k + 1) == "clock" {
+        k += 2;
+    }
+    let mut take = |words: &[&str], evening: bool| {
+        if pm.is_none() && w.get(k..k + words.len()) == Some(words) {
+            pm = Some(evening);
+            k += words.len();
+        }
+    };
+    take(&["am"], false);
+    take(&["pm"], true);
+    take(&["in", "the", "morning"], false);
+    take(&["in", "the", "evening"], true);
+    take(&["in", "the", "afternoon"], true);
+    take(&["at", "night"], hh >= 6 && hh < 12);
+    take(&["tonight"], hh >= 5 && hh < 12);
+    match pm {
+        Some(true) if hh < 12 => hh += 12,
+        Some(false) if hh == 12 => hh = 0,
+        _ => {}
+    }
+    Some((Clock { hh, mm, exact: pm.is_some() || hh > 12 || hh == 0 }, k))
 }
 
 fn extract_scheduled_label(norm: &str) -> String {
@@ -750,6 +875,64 @@ mod tests {
         for (said, secs) in [("set a timer for 1.5 minutes", 90), ("timer for two and a half minutes", 150), ("set a timer for twenty five minutes", 1500)] {
             assert!(matches!(parse_timer_intent(said), Some(TimerIntent::SetTimer { duration_secs, .. }) if duration_secs == secs), "{}", said);
         }
+    }
+
+    #[test]
+    fn times_of_the_clock() {
+        let read = |s: &str| {
+            let w: Vec<&str> = s.split(' ').collect();
+            spoken_clock(&w).map(|(c, k)| (c.hh, c.mm, c.exact, k))
+        };
+        for (s, want) in [
+            ("7", (7, 0, false, 1)),
+            ("7 pm", (19, 0, true, 2)),
+            ("7pm please", (19, 0, true, 1)),
+            ("11:30", (11, 30, false, 1)),
+            ("7:30 am", (7, 30, true, 2)),
+            ("seven thirty", (7, 30, false, 2)),
+            ("8 oclock in the evening", (20, 0, true, 5)),
+            ("half past 6", (6, 30, false, 3)),
+            ("quarter to 8 pm", (19, 45, true, 4)),
+            ("10 at night", (22, 0, true, 3)),
+            ("12 am", (0, 0, true, 2)),
+            ("22:15", (22, 15, true, 1)),
+        ] {
+            assert_eq!(read(s), Some(want), "{s}");
+        }
+        for s in ["7 minutes", "50 percent", "a", "the door", "25", "3 more"] {
+            assert_eq!(read(s), None, "{s}");
+        }
+        let at = |hh: u32, mm: u32| hh * 3600 + mm * 60;
+        let seven = Clock { hh: 7, mm: 0, exact: false };
+        assert_eq!(seven.next_from(at(23, 0)), (7, 0, 8 * 3600));
+        assert_eq!(seven.next_from(at(14, 0)), (19, 0, 5 * 3600));
+        assert_eq!(Clock { exact: true, ..seven }.next_from(at(14, 0)), (7, 0, 17 * 3600));
+        assert_eq!(seven.next_from(at(7, 0)).2, 12 * 3600);
+    }
+
+    #[test]
+    fn alarms() {
+        let set = |s: &str| match parse_timer_intent(s) {
+            Some(TimerIntent::SetScheduled { hh, mm, label, tomorrow_forced, .. }) => Some((hh, mm, label, tomorrow_forced)),
+            _ => None,
+        };
+        assert_eq!(set("Set an alarm for 6:30 am."), Some((6, 30, ALARM.into(), false)));
+        assert_eq!(set("Wake me up at 7 am tomorrow."), Some((7, 0, ALARM.into(), true)));
+        assert_eq!(set("wake me up at 7 am to study"), Some((7, 0, "study".into(), false)));
+        let (hh, mm, label, _) = set("Wake me up at 7.").unwrap();
+        assert!(hh % 12 == 7 && mm == 0 && label == ALARM);
+        assert!(set("set an alarm for 7").is_some_and(|a| a.0 % 12 == 7));
+        // a length of time is a countdown
+        assert!(matches!(parse_timer_intent("set an alarm for 10 minutes"), Some(TimerIntent::SetTimer { duration_secs: 600, .. })));
+        assert!(matches!(parse_timer_intent("wake me up in 10 minutes"), Some(TimerIntent::SetTimer { duration_secs: 600, .. })));
+        for s in ["wake me up before you go", "wake me up", "wake me up when it ends", "the alarm went off"] {
+            assert_eq!(parse_timer_intent(s), None, "{s}");
+        }
+        for s in ["How long is left on the timer?", "What timers do I have?", "Do I have any reminders?", "Is the timer running?"] {
+            assert_eq!(parse_timer_intent(s), Some(TimerIntent::StatusQuery), "{s}");
+        }
+        let (_, said) = TimerManager::new().add_scheduled_reminder(6, 30, ALARM, false, false);
+        assert_eq!(said, "Alarm set for 6:30 AM, lad.");
     }
 
     #[test]

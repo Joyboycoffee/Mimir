@@ -322,7 +322,13 @@ pub fn mend(text: &str) -> String {
         out.push(c);
     }
     out.pop();
-    icon_heard(&out).unwrap_or(out)
+    let out = icon_heard(&out).or_else(|| play_heard(&out)).unwrap_or(out);
+    // "Hey Mimir, starter time of 10 seconds."
+    let low = out.to_ascii_lowercase();
+    match ["starter timer of ", "starter time of ", "starter timer for ", "starter time for "].iter().find_map(|p| low.find(p).map(|i| (i, p.len()))) {
+        Some((i, n)) if i == 0 || low[..i].ends_with(' ') => format!("{}start a timer of {}", &out[..i], &out[i + n..]),
+        _ => out,
+    }
 }
 
 /// "Try turning off the light now.", "would you mind closing Spotify?": the order in it, "turn off the light now." (24 Dec: no
@@ -350,6 +356,22 @@ pub fn plain_order(text: &str) -> String {
     // "try again", "try this one": no order in other words
     let Some(verb) = verb.filter(|_| w.len() > at + 1) else { return text.to_string() };
     std::iter::once(verb).chain(shown[at + 1..].iter().copied()).collect::<Vec<_>>().join(" ")
+}
+
+/// "Can you place six feet under?": the "play" in front of a title.
+fn play_heard(text: &str) -> Option<String> {
+    const BEFORE: &[&str] = &["okay", "ok", "now", "and", "then", "so", "please", "just", "yeah", "no", "can", "could", "will", "would", "you", "hey", "mimir"];
+    // "place it here", "place an order", "place your bets", "place is taken"
+    const PLACED: &[&str] = &[
+        "the", "a", "an", "it", "this", "that", "them", "these", "those", "my", "your", "his", "her", "our", "here", "there", "order", "orders", "all", "both", "bet", "bets",
+        "one", "in", "on", "at", "of", "to", "for", "is", "was", "looks", "and", "or", "names", "me", "him", "us", "files", "file", "holder",
+    ];
+    let shown: Vec<&str> = text.split_whitespace().collect();
+    let plain: Vec<String> = shown.iter().map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()).collect();
+    let at = plain.iter().position(|w| !BEFORE.contains(&w.as_str()))?;
+    let next = plain.get(at + 1)?;
+    (plain[at] == "place" && !PLACED.contains(&next.as_str()))
+        .then(|| shown.iter().enumerate().map(|(i, w)| if i == at { "play" } else { *w }).collect::<Vec<_>>().join(" "))
 }
 
 /// "Press the microphone, I can't.": the "icon" at the end of what is to be pressed, as speech-to-text wrote it.
@@ -758,6 +780,22 @@ pub fn unglue_verbs(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timer_heard_as_a_starter() {
+        assert_eq!(mend("starter time of 10 seconds."), "start a timer of 10 seconds.");
+        assert_eq!(mend("Okay, starter timer for five minutes"), "Okay, start a timer of five minutes");
+        assert_eq!(mend("a starter for ten"), "a starter for ten");
+    }
+
+    #[test]
+    fn a_play_heard_as_a_place() {
+        assert_eq!(mend("Can you place nine lives under?"), "Can you play nine lives under?");
+        assert_eq!(mend("Place some music."), "play some music.");
+        for t in ["Place it here.", "Place the file here.", "Place an order.", "This place looks nice.", "Place your bets.", "A nice place to eat", "Place."] {
+            assert_eq!(mend(t), t);
+        }
+    }
 
     #[test]
     fn an_order_in_other_words() {

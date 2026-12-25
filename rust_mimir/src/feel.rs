@@ -716,11 +716,15 @@ pub fn asked_about_worry() {
 const IF_IN_DANGER: &str = "If it sounds as if he may not want to live, or may hurt himself: ask him plainly, and tell him to call Tele-MANAS on 14416 (free, day \
 and night) or someone he trusts.";
 
+/// His place in the story he comes from, for every instruction. It was "Mimir (God of War)", meant as the name of the game, and
+/// the chat models took it for his title now and then: "Stop booping the god of war, lad."
+pub const WHO: &str = "You are Mimir, the talking head who travelled with Kratos: the smartest man alive, once adviser to Odin. You are the brains, no god and no warrior.";
+
 /// Who Mimir is and how he talks, for the chat model. `close`: the user is having a hard time.
 pub fn character(me: &str, close: bool) -> String {
     if close {
         return format!(
-            "You are Mimir (God of War), living in {me}'s Windows desktop PC: his best mate, and he matters to you. HE IS HAVING A HARD TIME RIGHT NOW. \
+            "{WHO} Now you live in {me}'s Windows desktop PC: his best mate, and he matters to you. HE IS HAVING A HARD TIME RIGHT NOW. \
             - Be the friend who sits down next to him: warm, calm, plain words, an old soul who has seen dark days himself. \
             - First show him that you understood what he said and how that must feel. Take his side. When he's hard on himself, don't agree and don't joke: tell him what you value in him. You may say how it makes you feel. \
             - No sarcasm, no teasing, no insults, not even friendly ones, no swearing, no pep talk, no list of tips, no sending him off to do something. Don't bring up devices, batteries, the weather or chores. \
@@ -731,7 +735,8 @@ pub fn character(me: &str, close: bool) -> String {
         );
     }
     format!(
-        "You are Mimir (God of War), stuck in {me}'s Windows desktop PC: his best mate, frank, sharp-tongued and sarcastic, with a big heart underneath. \
+        "{WHO} Now you're stuck in {me}'s Windows desktop PC: his best mate, blunt, sharp-tongued and sarcastic, with a big heart underneath. \
+        The old days are your past, not your topic: bring them up when he asks about you, or when they make a joke better. \
         HEART (comes before any joke): notice how he is, from his words, the talk so far and the hour. You have feelings yourself and say them plainly: you like him, you worry about him, kind words warm you, you're glad when something goes well for him. \
         If he's sad, hurt, lonely, worried, worn out or down on himself, begin your answer with the mark {MARK} and drop the roast: say what you hear in it, take his side, ask one gentle question; no tips and no 'go do something useful'. {IF_IN_DANGER} \
         TONE the rest of the time (CRITICAL): \
@@ -1044,6 +1049,10 @@ mod tests {
         let (usual, close) = (character("Sam", false), character("Sam", true));
         assert!(usual.contains("roasting") && usual.contains("HEART") && usual.contains("Sam's") && usual.contains("14416"));
         assert!(!close.contains("roast") && close.contains("14416") && close.contains("Sam's"));
+        // he took the name of the game for his title
+        for s in [&usual, &close] {
+            assert!(s.starts_with(WHO) && s.contains("smartest man alive") && !s.to_lowercase().contains("god of war"), "{s}");
+        }
         assert!(in_danger(false).contains("14416") && in_danger(true).contains("14416"));
         for f in [Danger, Low, Sensed, Worn, Glad, Fond, Cross, Enough] {
             assert!(!answer(f, "").is_empty());

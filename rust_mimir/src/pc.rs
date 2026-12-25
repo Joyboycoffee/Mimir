@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, mouse_event, GetLastInputInfo, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0,
     INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     LASTINPUTINFO, MAPVK_VK_TO_VSC, MOUSEEVENTF_MOVE, VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_SHIFT, VK_VOLUME_MUTE,
+    VK_MEDIA_PREV_TRACK, VK_MENU, VK_RETURN, VK_SHIFT, VK_SNAPSHOT, VK_VOLUME_MUTE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1264,8 +1264,17 @@ fn same_app(installed: &str, name: &str) -> bool {
     a == b || (a.len() >= 6 && b.len() >= 6 && b.starts_with(&a) && !name.to_lowercase().starts_with(&installed.trim().to_lowercase()))
 }
 
+/// A page of the house ("open Immich"), from personal.json.
+fn own_site(name: &str) -> Option<(&'static str, &'static str)> {
+    let found = crate::personal::get().sites.iter().find(|(n, url)| n.eq_ignore_ascii_case(name) && url.starts_with("http"))?;
+    Some((found.0.as_str(), found.1.as_str()))
+}
+
 /// Sites with no app on this PC (he asked to open Gmail, and the chat model said it had).
 fn known_site(name: &str) -> Option<(&'static str, &'static str)> {
+    if let Some(own) = own_site(name) {
+        return Some(own);
+    }
     Some(match name {
         "gmail" => ("Gmail", "https://mail.google.com"),
         "google maps" | "maps" => ("Google Maps", "https://maps.google.com"),
@@ -1512,6 +1521,41 @@ if (-not $eps) {{
     match run_ps(&script).and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())) {
         Ok(v) => v,
         Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+/// How loud the PC is, in percent, and whether it is muted.
+pub fn volume_now() -> Option<(i32, bool)> {
+    if cfg!(test) {
+        return Some((TEST_VOLUME_PCT, false));
+    }
+    // on a thread of its own: this one may have set up COM in another way
+    let look = || {
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let speakers = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia))
+                .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+                .ok()?;
+            let level = speakers.GetMasterVolumeLevelScalar().ok()?;
+            Some(((level * 100.0).round() as i32, speakers.GetMute().ok()?.as_bool()))
+        }
+    };
+    std::thread::spawn(look).join().ok().flatten()
+}
+
+/// "Mute it", "unmute": the key only flips it, so an "unmute" while there was sound took it away.
+pub fn mute(quiet: bool) -> String {
+    match volume_now() {
+        Some((_, true)) if quiet => "It's muted already, lad.".to_string(),
+        Some((now, false)) if !quiet => format!("It isn't muted, lad. The volume's at {} percent.", now),
+        _ => {
+            let _ = execute_pc_action("volume_mute", None, None);
+            if quiet { "Muted, lad." } else { "The sound's back, lad." }.to_string()
+        }
     }
 }
 
@@ -2324,9 +2368,10 @@ fn close_page(name: &str) -> Option<Value> {
     })
 }
 
+const BROWSERS: &[&str] = &["brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"];
+
 /// The window is a browser with the page called `name` (or as the site calls itself) in front.
 fn shows_page(exe: &str, title: &str, name: &str, shown: Option<&str>) -> bool {
-    const BROWSERS: &[&str] = &["brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"];
     let words = |s: &str| {
         let w: Vec<String> = s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
         format!(" {} ", w.join(" "))
@@ -2353,7 +2398,12 @@ fn close_windows_of(name: &str) -> Value {
     if wins.is_empty() {
         return close_page(name).unwrap_or_else(|| json!({"ok": false, "not_running": true, "error": format!("{} has no window open.", name)}));
     }
-    for w in &wins {
+    ask_to_close(&wins, name)
+}
+
+/// As with the X in their corner, and whether they went.
+fn ask_to_close(wins: &[WinInfo], name: &str) -> Value {
+    for w in wins {
         unsafe { PostMessageW(w.hwnd as HWND, WM_CLOSE, 0, 0) };
     }
     let open = |w: &WinInfo| unsafe { IsWindow(w.hwnd as HWND) != 0 && IsWindowVisible(w.hwnd as HWND) != 0 };
@@ -2364,6 +2414,83 @@ fn close_windows_of(name: &str) -> Value {
     let asks = wins.iter().any(open);
     crate::log(&format!("Asked {} window(s) of {} to close{}", wins.len(), name, if asks { ", still open" } else { "" }));
     json!({"ok": !asks, "closed": name, "asks": asks, "error": if asks { "It is still open; it may be asking something first, such as whether to save." } else { "" }})
+}
+
+/// "Close this window": the one in front. `tab`: only "this" was said, and in a browser that is the page, not all of them.
+/// Never a game, and nothing of Windows' own (the desktop, the taskbar, the start menu).
+fn close_front(tab: bool) -> Value {
+    const WINDOWS_OWN: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"];
+    let front = read_window_info(unsafe { GetForegroundWindow() }, true).filter(|w| {
+        !WINDOWS_OWN.contains(&class_of(w.hwnd).as_str()) && !w.exe.to_lowercase().starts_with("mimir")
+    });
+    let Some(w) = front else { return json!({"ok": false, "nothing": true, "error": "No window is in front."}) };
+    let name = crate::screen::app_label(&w.title);
+    if w.path.is_empty() || is_game(&w.path, &class_of(w.hwnd), &w.title) || windows_lists_as_game(&w.path) {
+        return json!({"ok": false, "game": true, "closed": name, "error": "That is a game, and games are never closed."});
+    }
+    if tab && BROWSERS.contains(&w.exe.to_lowercase().as_str()) {
+        return match crate::keys::combo_from_spec("ctrl+w") {
+            Ok(c) => {
+                crate::keys::press_combo(&c);
+                json!({"ok": true, "closed": "the tab", "tab": true})
+            }
+            Err(e) => json!({"ok": false, "closed": name, "error": e}),
+        };
+    }
+    ask_to_close(&[w], &name)
+}
+
+/// Win+Print Screen: Windows takes the picture and saves it. That it did shows in the folder, where a new file lies then.
+fn screenshot() -> Value {
+    let newest = || {
+        let files = std::fs::read_dir(crate::files::screenshots_folder().ok()?).ok()?;
+        files.flatten().filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path()))).max()
+    };
+    let before = newest();
+    let _no_pill = crate::overlay::OutOfCapture::new();
+    unsafe {
+        keybd_event(VK_LWIN as u8, 0, 0, 0);
+        keybd_event(VK_SNAPSHOT as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+        keybd_event(VK_SNAPSHOT as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some((_, file)) = newest().filter(|n| before.as_ref() != Some(n)) {
+            return json!({"ok": true, "action": "screenshot", "saved": file.to_string_lossy()});
+        }
+    }
+    json!({"ok": false, "error": "Windows saved no new picture in the Screenshots folder."})
+}
+
+/// Sleep and log-out wait until Mimir has said so; "cancel" meanwhile counts this up.
+static LEAVING: AtomicU32 = AtomicU32::new(0);
+
+fn leave_soon(action: &str, go: impl FnOnce() + Send + 'static) -> Value {
+    const AFTER: Duration = Duration::from_secs(6);
+    let mine = LEAVING.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(AFTER);
+        if LEAVING.load(Ordering::SeqCst) == mine {
+            go();
+        }
+    });
+    json!({"ok": true, "action": action, "delay_seconds": AFTER.as_secs()})
+}
+
+/// Windows' own call to sleep: (hibernate, force, no wake-ups).
+type Suspend = unsafe extern "system" fn(u8, u8, u8) -> u8;
+
+fn suspend_call() -> Option<Suspend> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let dll = LoadLibraryW(to_wide("powrprof.dll").as_ptr());
+        if dll.is_null() {
+            return None;
+        }
+        GetProcAddress(dll, c"SetSuspendState".as_ptr() as *const u8).map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Suspend>(f))
+    }
 }
 
 /// `name` is a Steam game or one of the games in the list of apps.
@@ -2390,7 +2517,7 @@ pub(crate) mod in_tests {
             "wifi_enable", "wifi_off", "wifi_disable", "wifi_connect", "wifi_disconnect", "set_audio_device",
             "switch_audio_device", "set_window_transparency", "system_transparency", "pin_window", "always_on_top",
             "focus_window", "minimize_window", "maximize_window", "create_restore_point", "make_restore_point",
-            "restore_point",
+            "restore_point", "sleep_pc", "log_out", "close_front", "screenshot",
         ];
         REAL.contains(&act).then(|| json!({"ok": true, "action": act, "simulated": true}))
     }
@@ -2456,6 +2583,13 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                 None
             };
 
+            // before an app of nearly that name: the Jellyfin server has an icon of its own
+            if let Some((name, url)) = own_site(&norm).filter(|_| app_arg.is_none()) {
+                return match open_url_in_brave(url) {
+                    Ok(()) => json!({"ok": true, "action": "open_app", "launched": name, "url": url}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                };
+            }
             if let Some((exe, default_args)) = curated.get(&norm) {
                 let args_to_pass = app_arg.or(default_args.as_deref());
                 let hint = focus_hint_for(&norm, exe, args_to_pass);
@@ -2786,7 +2920,20 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                 .spawn();
             json!({"ok": true, "action": "restart", "delay_seconds": 30})
         }
+        // not hibernation, nothing forced, and the network may still wake it
+        "sleep_pc" => match suspend_call() {
+            Some(sleep) => leave_soon("sleep_pc", move || {
+                unsafe { sleep(0, 0, 0) };
+            }),
+            None => json!({"ok": false, "error": "Windows' call for sleep is missing."}),
+        },
+        "log_out" => leave_soon("log_out", || {
+            let _ = Command::new("shutdown.exe").arg("/l").creation_flags(CREATE_NO_WINDOW).spawn();
+        }),
+        "close_front" => close_front(tgt == "tab"),
+        "screenshot" => screenshot(),
         "cancel_shutdown" | "abort_shutdown" => {
+            LEAVING.fetch_add(1, Ordering::SeqCst);
             let ok = Command::new("shutdown.exe")
                 .args(["/a"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -3587,7 +3734,8 @@ fn extract_open_target(clean: &str) -> Option<String> {
             t = r.trim();
         }
     }
-    for tail in [" again", " application", " app", " program", " window"] {
+    // "Open Jelly, then."
+    for tail in [" then", " now", " again", " application", " app", " program", " window"] {
         if let Some(r) = t.strip_suffix(tail) {
             t = r.trim();
         }
@@ -3957,13 +4105,8 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
     }
 
     // 4. Volume Controls
-    if padded.contains(" mute ") && !padded.contains(" unmute ") {
-        let _ = execute_pc_action("volume_mute", None, None);
-        return Some("Toggled mute on your PC.".to_string());
-    }
-    if padded.contains(" unmute ") {
-        let _ = execute_pc_action("volume_mute", None, None);
-        return Some("Unmuted your PC.".to_string());
+    if padded.contains(" mute ") || padded.contains(" unmute ") {
+        return Some(mute(!padded.contains(" unmute ")));
     }
     // "increase the volume by 5%" (relative), "volume to 30" (absolute), "turn it up" (+10)
     if let Some(reply) = handle_volume_intent(&norm) {
@@ -4024,6 +4167,16 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
 #[cfg(test)]
 mod pc_tests {
     use super::*;
+
+    /// The sound is on in the tests.
+    #[test]
+    fn mute_and_unmute_do_what_they_say() {
+        let _ = in_tests::take();
+        assert_eq!(mute(false), "It isn't muted, lad. The volume's at 15 percent.");
+        assert!(in_tests::take().is_empty());
+        assert_eq!(mute(true), "Muted, lad.");
+        assert!(format!("{:?}", in_tests::take()).contains("volume_mute"));
+    }
 
     #[test]
     fn volume_by_is_relative_and_to_is_absolute() {

@@ -894,6 +894,9 @@ fn is_explicit_web_url(target_low: &str) -> Option<String> {
 }
 
 fn adb_open_app(target: &str) -> Result<String, String> {
+    if cfg!(test) {
+        return Err("no phone in a test".into());
+    }
     let adb = adb_exe_path().ok_or_else(|| "adb not found".to_string())?;
     let serial = adb_first_serial().ok_or_else(|| "no adb device".to_string())?;
     let low = target.trim().to_ascii_lowercase();

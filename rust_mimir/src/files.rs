@@ -23,8 +23,8 @@ use windows::Win32::UI::Shell::{
     IFolderView2, IShellBrowser, IShellFolderViewDual, IShellItem, IShellView, IShellWindows, IWebBrowserApp,
     ShellWindows, SID_STopLevelBrowser, SIGDN_NORMALDISPLAY, SVGIO_ALLVIEW, SVGIO_BACKGROUND, SVSI_DESELECTOTHERS,
     SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SVUIA_ACTIVATE_FOCUS, SWC_DESKTOP, SWFO_NEEDDISPATCH,
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos,
-    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Screenshots,
+    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindowVisible, GUITHREADINFO,
@@ -373,12 +373,6 @@ impl At {
 
     /// What File Explorer is pointed at: a path, or a Shell name for the places that are not on a disk.
     fn target(self) -> Result<String, String> {
-        let known = |id: &windows::core::GUID| unsafe {
-            let pw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).map_err(|e| e.message().to_string())?;
-            let path = pw.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(pw.0 as *const _));
-            Ok(path)
-        };
         match self {
             At::Drive(c) => Ok(format!("{}:\\", c)),
             At::Downloads => known(&FOLDERID_Downloads),
@@ -391,6 +385,20 @@ impl At {
             At::RecycleBin => Ok("::{645FF040-5081-101B-9F08-00AA002F954E}".into()),
         }
     }
+}
+
+fn known(id: &windows::core::GUID) -> Result<String, String> {
+    unsafe {
+        let pw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).map_err(|e| e.message().to_string())?;
+        let path = pw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(pw.0 as *const _));
+        Ok(path)
+    }
+}
+
+/// Where Windows saves what Win+Print Screen takes; an error before the first one.
+pub fn screenshots_folder() -> Result<String, String> {
+    known(&FOLDERID_Screenshots)
 }
 
 const PLACE_OPEN: &[&str] = &[

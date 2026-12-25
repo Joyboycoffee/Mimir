@@ -22,7 +22,7 @@ const COMMAND_VERBS: &[&str] = &[
 ];
 
 /// Commands Mimir carries out on the PC itself (apps, media, typing, keys). Only these are split off
-/// from chat; "It's hot. Turn on the fan." stays whole for the LLM and its Home Assistant tools.
+/// from chat; "It's hot. Turn on the fan." stays whole, and said.rs finds the command in it.
 const LOCAL_VERBS: &[&str] = &[
     "open", "launch", "start", "close", "quit", "exit", "play", "resume", "pause", "skip", "next", "previous",
     "mute", "unmute", "volume", "minimize", "maximize", "focus", "bring", "type", "dictate", "press", "lock",

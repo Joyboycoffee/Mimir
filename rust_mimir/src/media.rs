@@ -217,6 +217,166 @@ pub fn parse(text: &str) -> Option<Ask> {
     Some((cmd, place.or(kind)))
 }
 
+/// What the player can do besides next and pause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extra {
+    /// Seconds ahead, or back
+    Move(i64),
+    /// Seconds from the start
+    To(u64),
+    Restart,
+    Repeat(bool),
+    Shuffle(bool),
+}
+
+/// "Skip ahead 30 seconds", "jump to 2 minutes", "play it again", "repeat this song", "shuffle my playlist". Up to 24 Dec
+/// "play it again" looked for a song of that name, and the others went to the chat model, which cannot do them.
+pub fn parse_extra(text: &str) -> Option<Extra> {
+    const RESTART: &[&str] = &[
+        "replay", "replay it", "replay this", "replay that", "replay this one", "replay the music", "play it again", "play this again", "play that again",
+        "play the same thing again", "play it once more", "play it one more time", "play this one more time", "play it from the beginning", "play it from the start",
+        "play from the beginning", "play from the start", "play from the top", "play this from the beginning", "from the beginning", "from the start", "from the top",
+        "start over", "start it over", "start again", "start it again", "start from the beginning", "start it from the beginning", "start from the start",
+        "restart the music", "go back to the beginning", "go back to the start", "go to the beginning", "back to the beginning", "back to the start",
+        "jump to the beginning", "rewind to the beginning", "rewind to the start", "rewind it to the beginning", "take it back to the beginning", "run it back",
+        "play it from the top", "take it from the top",
+    ];
+    const RESTART_SONG: &[&str] = &[
+        "replay _", "play _ again", "play _ once more", "play _ one more time", "play _ from the beginning", "play _ from the start", "start _ over",
+        "start _ again", "start _ from the beginning", "restart _", "play the same song", "play the same song again", "play the same one again", "play the same track again",
+    ];
+    const REPEAT_ON: &[&str] = &[
+        "repeat _", "loop _", "loop it", "loop this", "loop that", "put it on repeat", "put this on repeat", "put _ on repeat", "put it on loop", "put this on loop",
+        "put _ on loop", "turn on repeat", "turn repeat on", "turn on loop", "turn on the loop", "turn on the repeat", "repeat on", "loop on", "enable repeat",
+        "enable loop", "play it on repeat", "play this on repeat", "play _ on repeat", "play it on loop", "play this on loop", "play _ on loop", "keep repeating _",
+        "keep repeating it", "keep repeating this", "keep playing _", "set it on repeat", "set _ on repeat", "repeat mode on", "keep _ on repeat", "keep it on repeat",
+    ];
+    const REPEAT_OFF: &[&str] = &[
+        "stop repeating", "stop repeating _", "stop repeating it", "stop repeating this", "stop looping", "stop looping _", "stop looping it", "stop the loop",
+        "stop the repeat", "repeat off", "loop off", "turn off repeat", "turn repeat off", "turn off the repeat", "turn off loop", "turn off the loop", "turn loop off",
+        "disable repeat", "disable loop", "dont repeat _", "dont repeat it", "take it off repeat", "no repeat",
+    ];
+    const SHUFFLE_ON: &[&str] = &[
+        "shuffle", "shuffle it", "shuffle this", "shuffle them", "shuffle on", "shuffle play", "shuffle mode", "shuffle mode on", "turn on shuffle", "turn on the shuffle",
+        "turn shuffle on", "enable shuffle", "play on shuffle", "play it on shuffle", "put it on shuffle", "put them on shuffle", "shuffle _", "play _ on shuffle",
+        "put _ on shuffle", "mix it up",
+    ];
+    const SHUFFLE_OFF: &[&str] = &[
+        "shuffle off", "turn off shuffle", "turn off the shuffle", "turn shuffle off", "disable shuffle", "stop shuffle", "stop the shuffle", "stop shuffling",
+        "stop shuffling _", "dont shuffle", "dont shuffle _", "no shuffle", "unshuffle", "shuffle mode off",
+    ];
+    let all = crate::basics::core(text);
+    let mut w: Vec<&str> = all.iter().map(String::as_str).collect();
+    if w.is_empty() || w.len() > 14 {
+        return None;
+    }
+    if let [r @ .., "on" | "in", "spotify" | "youtube"] = &w[..] {
+        w = r.to_vec();
+    }
+    // the song itself becomes "_": "this song", "the current track", "my playlist"
+    const SONG: &[&str] = &["song", "songs", "track", "tracks", "music", "video", "tune"];
+    const LIST: &[&str] = &["playlist", "playlists", "album", "queue", "library"];
+    let said = {
+        let mut out: Vec<&str> = Vec::new();
+        let mut i = 0;
+        while i < w.len() {
+            let from = i;
+            if matches!(w[i], "the" | "this" | "that" | "my" | "these" | "all") {
+                i += 1;
+                while i < w.len() && matches!(w[i], "the" | "my" | "current" | "liked" | "favourite" | "favorite" | "whole" | "same" | "entire") {
+                    i += 1;
+                }
+            }
+            let named = w.get(i).filter(|x| SONG.contains(x) || LIST.contains(x));
+            match named {
+                Some(_) if from < i || w.len() <= 2 => {
+                    out.push("_");
+                    i += 1;
+                }
+                _ => {
+                    i = from;
+                    out.push(w[i]);
+                    i += 1;
+                }
+            }
+        }
+        out.join(" ")
+    };
+    let is = |list: &[&str]| list.contains(&said.as_str()) || list.contains(&w.join(" ").as_str());
+    if is(RESTART) || is(RESTART_SONG) {
+        return Some(Extra::Restart);
+    }
+    for (on, off, what) in [(REPEAT_ON, REPEAT_OFF, Extra::Repeat as fn(bool) -> Extra), (SHUFFLE_ON, SHUFFLE_OFF, Extra::Shuffle)] {
+        if is(on) || is(off) {
+            return Some(what(is(on)));
+        }
+    }
+    let marks: Vec<&str> = said.split(' ').collect();
+    place_in_the_song(&marks)
+}
+
+/// "skip 40 seconds of _", "go back 10 seconds", "jump to 1 30", "rewind a bit", "skip to the 3 minute mark".
+fn place_in_the_song(w: &[&str]) -> Option<Extra> {
+    let w = match w {
+        [r @ .., "of" | "in", "_" | "it"] => r,
+        _ => w,
+    };
+    // the way it goes: ahead, back, or whichever the next word says
+    let (mut way, rest) = match w {
+        ["fast", "forward", r @ ..] | ["skip", r @ ..] | ["forward", r @ ..] => (1, r),
+        ["rewind", r @ ..] => (-1, r),
+        ["go" | "jump" | "move" | "seek" | "take" | "bring" | "scrub", r @ ..] => (0, r),
+        _ => return None,
+    };
+    let sure = !matches!(w[0], "go" | "move" | "take" | "bring");
+    let rest = if let ["it" | "this" | "that" | "_", r @ ..] = rest { r } else { rest };
+    let (dir, rest) = match rest {
+        ["ahead" | "forward" | "forwards", r @ ..] => (1, r),
+        ["back" | "backward" | "backwards", r @ ..] => (-1, r),
+        r => (0, r),
+    };
+    if dir != 0 {
+        way = dir;
+    }
+    let length = |r: &[&str]| -> Option<u64> {
+        let r = if let ["like" | "about" | "around" | "by" | "another" | "just" | "roughly" | "maybe", r @ ..] = r { r } else { r };
+        let owned: Vec<String> = r.iter().map(|x| x.to_string()).collect();
+        let (secs, n) = crate::home::read_duration(&owned)?;
+        match &r[n..] {
+            [] | ["mark"] => Some(secs),
+            // "2 minutes 30"
+            [s] if secs % 60 == 0 => s.parse::<u64>().ok().filter(|s| *s < 60).map(|s| secs + s),
+            _ => {
+                let more = if let ["and", m @ ..] = &r[n..] { m } else { &r[n..] };
+                let owned: Vec<String> = more.iter().map(|x| x.to_string()).collect();
+                crate::home::read_duration(&owned).filter(|(_, k)| *k == more.len()).map(|(s, _)| secs + s)
+            }
+        }
+        .filter(|s| *s > 0 && *s <= 4 * 3600)
+    };
+    match rest {
+        ["to", r @ ..] => {
+            let r = if let ["the", r @ ..] = r { r } else { r };
+            // "1:30"
+            if let [m, s] = r {
+                if let (true, Ok(m), Ok(s)) = (sure, m.parse::<u64>(), s.parse::<u64>()) {
+                    return (m < 240 && s < 60 && r[1].len() == 2).then_some(Extra::To(m * 60 + s));
+                }
+            }
+            length(r).map(Extra::To)
+        }
+        // "rewind", "fast forward", "skip ahead"; "skip" alone is the next song, "go back" the page before
+        [] if w[0] == "rewind" || w == ["seek", "back"] => Some(Extra::Move(-10)),
+        [] if w[0] == "fast" || (w[0] == "skip" && dir == 1) => Some(Extra::Move(30)),
+        ["a", "bit"] | ["a", "little"] | ["a", "little", "bit"] | ["a", "few", "seconds"] | ["some", "seconds"] if way != 0 && (sure || dir != 0) => {
+            // "skip a bit"
+            Some(Extra::Move(way * 10))
+        }
+        r if way != 0 => length(r).map(|s| Extra::Move(way * s as i64)),
+        _ => None,
+    }
+}
+
 /// What came of it: whether it worked, the words for it, and what plays now ("Starboy by The Weeknd").
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -322,7 +482,7 @@ pub fn take_later() -> Option<String> {
     l.pop().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).map(|(_, t)| t)
 }
 
-pub use live::{is_playing, run, spotify_play, spotify_state, video_track};
+pub use live::{extra, is_playing, now_playing, run, spotify_play, spotify_state, video_track};
 
 /// Whether something may be playing, for the thread that listens: it waits 0.3 s at most, and "maybe" is a yes.
 pub fn may_be_playing() -> bool {
@@ -362,6 +522,14 @@ mod live {
     pub fn video_track() -> Option<(String, String)> {
         None
     }
+
+    pub fn extra(e: Extra) -> Outcome {
+        Outcome { ok: true, said: format!("{:?}", e), ..Default::default() }
+    }
+
+    pub fn now_playing() -> Option<(String, String, bool)> {
+        None
+    }
 }
 
 #[cfg(not(test))]
@@ -375,6 +543,7 @@ mod real {
         GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     };
+    use windows::Media::MediaPlaybackAutoRepeatMode as Again;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
     /// Runs `f` with the players Windows lists (those whose app `wanted` accepts); None when Windows does not answer.
@@ -530,6 +699,128 @@ mod real {
             (false, _) => "The player won't start, lad.".into(),
         };
         done(ok, said, s)
+    }
+
+    /// Where the song is now: Windows only keeps the place it was at when the player last spoke up.
+    fn place(s: &Session) -> f64 {
+        let at = position(s);
+        let told = s.GetTimelineProperties().and_then(|t| t.LastUpdatedTime()).map_or(0, |t| t.UniversalTime);
+        // both count from 1601
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() + 11_644_473_600.0;
+        let since = now - told as f64 / 1e7;
+        if plays(s) && (0.0..4.0 * 3600.0).contains(&since) { at + since } else { at }
+    }
+
+    /// "2 minutes and 5 seconds"
+    fn length(secs: f64) -> String {
+        crate::timer::format_duration_friendly(secs.max(0.0).round() as u64)
+    }
+
+    fn go_to(s: &Session, to: f64) -> bool {
+        let taken = s.TryChangePlaybackPositionAsync((to * 1e7) as i64).and_then(|a| a.get()).unwrap_or(false);
+        taken && wait_until(Duration::from_millis(1800), || (place(s) - to).abs() < 4.0)
+    }
+
+    pub(super) fn extra_on(all: Vec<(Session, Seen)>, e: Extra) -> Outcome {
+        let seen: Vec<Seen> = all.iter().map(|(_, s)| s.clone()).collect();
+        // shuffle and repeat are Spotify's when nothing plays
+        let kind = matches!(e, Extra::Repeat(_) | Extra::Shuffle(_)).then_some(Kind::Music);
+        let Some(i) = choose(&seen, kind) else {
+            return Outcome { said: "Nothing's playing, lad.".into(), no_player: true, ..Default::default() };
+        };
+        let s = &all[i].0;
+        let controls = s.GetPlaybackInfo().and_then(|p| p.Controls());
+        let can = |f: fn(&windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackControls) -> windows::core::Result<bool>| {
+            controls.as_ref().is_ok_and(|c| f(c).unwrap_or(false))
+        };
+        match e {
+            Extra::Repeat(on) => {
+                if !can(|c| c.IsRepeatEnabled()) {
+                    return done(false, "This player has no repeat I can reach, lad.", s);
+                }
+                let want = if on { Again::Track } else { Again::None };
+                let _ = s.TryChangeAutoRepeatModeAsync(want).and_then(|a| a.get());
+                let set = || s.GetPlaybackInfo().and_then(|p| p.AutoRepeatMode()).and_then(|m| m.Value()).is_ok_and(|m| m == want);
+                let ok = wait_until(Duration::from_millis(1500), set);
+                let said = match (ok, on) {
+                    (true, true) => "On repeat.",
+                    (true, false) => "Repeat's off.",
+                    _ => "It didn't take that, lad.",
+                };
+                done(ok, said, s)
+            }
+            Extra::Shuffle(on) => {
+                if !can(|c| c.IsShuffleEnabled()) {
+                    return done(false, "This player has no shuffle I can reach, lad.", s);
+                }
+                let _ = s.TryChangeShuffleActiveAsync(on).and_then(|a| a.get());
+                let set = || s.GetPlaybackInfo().and_then(|p| p.IsShuffleActive()).and_then(|m| m.Value()).is_ok_and(|m| m == on);
+                let ok = wait_until(Duration::from_millis(1500), set);
+                // "shuffle my playlist" with the music paused: it is to play
+                if ok && on && !plays(s) {
+                    let _ = s.TryPlayAsync().and_then(|a| a.get());
+                }
+                let said = match (ok, on) {
+                    (true, true) => "Shuffling.",
+                    (true, false) => "Shuffle's off.",
+                    _ => "It didn't take that, lad.",
+                };
+                done(ok, said, s)
+            }
+            Extra::Move(_) | Extra::To(_) | Extra::Restart => {
+                if !can(|c| c.IsPlaybackPositionEnabled()) {
+                    return done(false, "This player doesn't let me jump around in it, lad.", s);
+                }
+                let end = s.GetTimelineProperties().and_then(|t| t.EndTime()).map_or(0.0, |t| t.Duration as f64 / 1e7);
+                let from = place(s).max(0.0);
+                let to = match e {
+                    Extra::Move(d) => from + d as f64,
+                    Extra::To(t) => t as f64,
+                    _ => 0.0,
+                };
+                if end > 0.0 && to >= end - 1.0 {
+                    return done(false, format!("That's past the end, lad. It's only {} long.", length(end)), s);
+                }
+                let to = to.max(0.0);
+                let ok = go_to(s, to);
+                if ok && e == Extra::Restart && !plays(s) {
+                    let _ = s.TryPlayAsync().and_then(|a| a.get());
+                }
+                let said = match e {
+                    _ if !ok => "The player didn't take that, lad.".to_string(),
+                    Extra::Restart => "From the top.".to_string(),
+                    Extra::Move(d) if d > 0 => format!("{} ahead.", length(d as f64)),
+                    Extra::Move(_) if to == 0.0 => "Back at the start.".to_string(),
+                    Extra::Move(d) => format!("{} back.", length(-d as f64)),
+                    _ => format!("At {}.", length(to)),
+                };
+                done(ok, said, s)
+            }
+        }
+    }
+
+    /// Does it and says how it went.
+    pub fn extra(e: Extra) -> Outcome {
+        let out = with_players(|_| true, move |all| extra_on(all, e)).unwrap_or_else(|| Outcome {
+            said: "The player isn't answering, lad.".into(),
+            ..Default::default()
+        });
+        crate::log(&format!("Media {:?}: {}", e, out.said));
+        out
+    }
+
+    /// Title, artist, and whether it plays: what is heard now, else what was paused last.
+    pub fn now_playing() -> Option<(String, String, bool)> {
+        with_players(
+            |_| true,
+            |all| {
+                let seen: Vec<Seen> = all.iter().map(|(_, s)| s.clone()).collect();
+                let i = choose(&seen, None)?;
+                let (title, artist) = track(&all[i].0);
+                Some((title, artist.trim_end_matches(" - Topic").trim_end_matches("VEVO").trim().to_string(), seen[i].playing))
+            },
+        )
+        .flatten()
     }
 
     pub(super) fn run_on(all: Vec<(Session, Seen)>, cmd: Cmd, kind: Option<Kind>) -> Outcome {
@@ -710,6 +1001,49 @@ mod tests {
     }
 
     #[test]
+    fn places_in_a_song() {
+        use Extra::*;
+        for (s, want) in [
+            ("Skip ahead 30 seconds.", Move(30)),
+            ("Can you please skip like 40 seconds of this song?", Move(40)),
+            ("Fast forward one minute.", Move(60)),
+            ("Go forward 10 seconds.", Move(10)),
+            ("Go back 10 seconds.", Move(-10)),
+            ("Rewind 15 seconds.", Move(-15)),
+            ("Rewind.", Move(-10)),
+            ("Rewind a bit.", Move(-10)),
+            ("Skip ahead.", Move(30)),
+            ("Jump to 2 minutes.", To(120)),
+            ("Can you please skip it to three minutes?", To(180)),
+            ("Skip to the 3 minute mark.", To(180)),
+            ("Skip to 1:30.", To(90)),
+            ("Go to 2 minutes 15 seconds.", To(135)),
+            ("Play it again.", Restart),
+            ("Play this song again.", Restart),
+            ("Replay the song.", Restart),
+            ("Play from the beginning.", Restart),
+            ("Restart the song.", Restart),
+            ("Repeat this song.", Repeat(true)),
+            ("Put this song on repeat.", Repeat(true)),
+            ("Stop repeating this song.", Repeat(false)),
+            ("Turn off repeat.", Repeat(false)),
+            ("Shuffle.", Shuffle(true)),
+            ("Shuffle my playlist.", Shuffle(true)),
+            ("Play my liked songs on shuffle.", Shuffle(true)),
+            ("Turn off shuffle.", Shuffle(false)),
+        ] {
+            assert_eq!(parse_extra(s), Some(want), "{s}");
+        }
+        for s in [
+            "Skip.", "Skip this song.", "Go back.", "Go ahead.", "Go forward.", "Repeat that.", "Say it again.", "Repeat after me.", "Next song.", "Go to 1:30.", "Go to sleep.",
+            "Move on.", "Play Starboy again and again.", "Play Again by Someone.", "Wait 30 seconds.", "Set a timer for 30 seconds.", "Restart the PC.", "Restart.", "Shuffle the cards.",
+            "Take it back.", "Jump.", "Skip the queue.", "Go to the next minute.", "Start the song.", "Play the music.", "Bring it back in 5 minutes.", "",
+        ] {
+            assert_eq!(parse_extra(s), None, "{s}");
+        }
+    }
+
+    #[test]
     fn the_player_that_plays_is_meant() {
         let p = |app: &str, playing, current| Seen { app: app.into(), playing, current };
         let both = [p("Spotify.exe", false, false), p("Brave.X", true, true)];
@@ -747,6 +1081,20 @@ mod tests {
         let t = Instant::now();
         let all = real::with_players(|_| true, |all| all.into_iter().map(|(_, s)| s).collect::<Vec<_>>());
         println!("{:?} in {:?}; Spotify {:?}", all, t.elapsed(), real::spotify_state());
+    }
+
+    /// MEDIA_DO ("skip ahead 30 seconds;play it again;shuffle") on the players whose app name holds MEDIA_APP.
+    #[test]
+    #[ignore]
+    fn live_extras() {
+        let app = std::env::var("MEDIA_APP").expect("MEDIA_APP");
+        for what in std::env::var("MEDIA_DO").unwrap().split(';') {
+            let e = parse_extra(what).expect(what);
+            let (app, t) = (app.clone(), Instant::now());
+            let out = real::with_players(move |a| a.contains(&app), move |all| real::extra_on(all, e));
+            println!("{what}: {:?} -> {:?} in {:?}", e, out, t.elapsed());
+        }
+        println!("now: {:?}", real::now_playing().map(|(t, _, p)| (t.chars().count(), p)));
     }
 
     /// MEDIA_DO ("next;previous;pause;play;toggle") on the players whose app name holds MEDIA_APP, a silent one made for it.

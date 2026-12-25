@@ -505,14 +505,9 @@ pub fn detect_calendar_intent(text: &str) -> Option<CalendarIntent> {
         return None;
     }
 
-    let (date_ymd, date_label, explicit_day) = if padded.contains(" tomorrow ") {
-        (current_ist_ymd_offset(1), "tomorrow".to_string(), true)
-    } else if padded.contains(" day after tomorrow ") {
-        (current_ist_ymd_offset(2), "the day after tomorrow".to_string(), true)
-    } else if padded.contains(" today ") {
-        (current_ist_ymd(), "today".to_string(), true)
-    } else {
-        (current_ist_ymd(), "today".to_string(), false)
+    let (date_ymd, date_label, explicit_day) = match named_day(&norm, crate::facts::today()) {
+        Some((offset, label)) => (current_ist_ymd_offset(offset), label, true),
+        None => (current_ist_ymd(), "today".to_string(), false),
     };
 
     if ["remove ", "delete ", "clear ", "cancel "]
@@ -578,6 +573,77 @@ pub fn detect_calendar_intent(text: &str) -> Option<CalendarIntent> {
     })
 }
 
+/// The day a request names, as days from today, and how to say it: "tomorrow", "on monday", "15th of december". `today`:
+/// days since 1970.
+pub(crate) fn named_day(norm: &str, today: i64) -> Option<(i64, String)> {
+    const DAYS: [&str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    const MONTHS: [&str; 12] =
+        ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    let w: Vec<&str> = norm.split_whitespace().collect();
+    let has = |x: &str| w.iter().any(|w| *w == x || w.strip_suffix('s') == Some(x));
+    if norm.contains("day after tomorrow") {
+        return Some((2, "the day after tomorrow".into()));
+    }
+    if has("tomorrow") {
+        return Some((1, "tomorrow".into()));
+    }
+    if has("today") || has("tonight") {
+        return Some((0, "today".into()));
+    }
+    let number = |x: &str| {
+        let digits = x.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let end = &x[digits.len()..];
+        digits.parse::<i64>().ok().filter(|n| (1..=31).contains(n) && matches!(end, "" | "st" | "nd" | "rd" | "th"))
+    };
+    // "15th of december", "december 15"; this year, or next year when it is long gone
+    if let Some((at, m)) = w.iter().enumerate().find_map(|(i, x)| MONTHS.iter().position(|m| m == x || (x.len() >= 3 && *x != "mar" && m.starts_with(x))).map(|m| (i, m as i64 + 1))) {
+        let before = at.checked_sub(1).map(|i| if w[i] == "of" { i.checked_sub(1) } else { Some(i) }).flatten().and_then(|i| number(w[i]));
+        let after = w.get(at + 1).and_then(|x| if *x == "the" { w.get(at + 2) } else { Some(x) }).and_then(|x| number(x));
+        if let Some(d) = before.or(after) {
+            let (year, _, _) = crate::ha::civil_from_days(today);
+            let mut offset = crate::ha::days_from_civil(year, m, d) - today;
+            if offset < -120 {
+                offset = crate::ha::days_from_civil(year + 1, m, d) - today;
+            }
+            let month = MONTHS[m as usize - 1];
+            return Some((offset, format!("{} {}", d, month[..1].to_uppercase() + &month[1..])));
+        }
+    }
+    let day = DAYS.iter().position(|d| has(d))? as i64;
+    let offset = (day - (today + 4).rem_euclid(7)).rem_euclid(7);
+    let name = DAYS[day as usize];
+    Some((offset, name[..1].to_uppercase() + &name[1..]))
+}
+
+/// "a meeting tomorrow at 5 pm" -> "meeting": the day and the time stand in the entry itself.
+fn without_day_and_time(title: &str) -> String {
+    let w: Vec<&str> = title.split_whitespace().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < w.len() {
+        if matches!(w[i], "at" | "by" | "from") {
+            if let Some((_, k)) = crate::timer::spoken_clock(&w[i + 1..]) {
+                i += 1 + k;
+                continue;
+            }
+        }
+        if let ["on" | "for" | "this" | "next", "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday", ..] = w[i..] {
+            i += 2;
+            continue;
+        }
+        if matches!(w[i], "tomorrow" | "today" | "tonight") {
+            i += 1;
+            continue;
+        }
+        out.push(w[i]);
+        i += 1;
+    }
+    if out.len() > 1 && matches!(out[0], "a" | "an" | "the") {
+        out.remove(0);
+    }
+    if out.is_empty() { title.to_string() } else { out.join(" ") }
+}
+
 fn extract_event_title(norm: &str) -> String {
     let mut s = norm.to_string();
     for lead in ["add ", "put ", "schedule ", "create "] {
@@ -615,13 +681,53 @@ fn extract_event_title(norm: &str) -> String {
     if clean.is_empty() {
         "scheduled event".to_string()
     } else {
-        clean.to_string()
+        without_day_and_time(clean)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::parse_ics_for_date;
+
+    #[test]
+    fn days_by_name_and_date() {
+        // Friday, 25 December 2026
+        let today = crate::ha::days_from_civil(2026, 12, 25);
+        let day = |s: &str| super::named_day(s, today);
+        for (s, offset, label) in [
+            ("what is on my schedule tomorrow", 1, "tomorrow"),
+            ("my schedule for the day after tomorrow", 2, "the day after tomorrow"),
+            ("today s schedule", 0, "today"),
+            ("my schedule on monday", 3, "Monday"),
+            ("fridays schedule", 0, "Friday"),
+            ("my schedule on 15th of december", -10, "15 December"),
+            ("my schedule january 3rd", 9, "3 January"),
+            ("my schedule on the 2nd of march", 67, "2 March"),
+        ] {
+            assert_eq!(day(s), Some((offset, label.to_string())), "{s}");
+        }
+        for s in ["my schedule", "what may be on my schedule", "my schedule this week", "march to the schedule"] {
+            assert_eq!(day(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn an_event_without_its_day_and_time() {
+        for (s, want) in [
+            ("add a meeting tomorrow at 5 pm to my schedule", "meeting"),
+            ("add make a restore point to my schedule", "make a restore point"),
+            ("add dinner with sam on monday at 8 to my calendar", "dinner with sam"),
+            ("add buy milk to my schedule", "buy milk"),
+        ] {
+            assert_eq!(super::extract_event_title(s), want, "{s}");
+        }
+        let Some(super::CalendarIntent::AddEvent { title, time_hh_mm, date_ymd, .. }) =
+            super::detect_calendar_intent("add a meeting tomorrow at 5 pm to my schedule")
+        else {
+            panic!("not an event")
+        };
+        assert_eq!((title.as_str(), time_hh_mm, date_ymd), ("meeting", Some((17, 0)), crate::ha::current_ist_ymd_offset(1)));
+    }
 
     #[test]
     fn test_parse_ics_utc_to_ist_and_all_day() {

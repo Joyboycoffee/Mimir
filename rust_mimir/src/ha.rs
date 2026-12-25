@@ -488,6 +488,29 @@ impl HaClient {
             .map_err(|e| e.to_string())
     }
 
+    /// What is known of the house without asking: the last summary, however old. For names, not for states.
+    pub fn known_summary(&self) -> String {
+        let kept = self.cache.lock().unwrap().summary.as_ref().map(|(_, s)| s.clone());
+        kept.filter(|s| !s.is_empty()).unwrap_or_else(|| self.load_disk_cache())
+    }
+
+    /// Whether a fan is on, and its speed in percent.
+    pub fn get_percentage(&self, entity_id: &str) -> Result<(bool, i64), String> {
+        let v: Value = self
+            .agent
+            .get(&format!("{}/api/states/{}", self.url, entity_id))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .timeout(Duration::from_secs(2))
+            .call()
+            .map_err(|e| e.to_string())?
+            .into_json()
+            .map_err(|e| e.to_string())?;
+        match v["state"].as_str() {
+            Some(s @ ("on" | "off")) => Ok((s == "on", v["attributes"]["percentage"].as_i64().unwrap_or(0))),
+            other => Err(other.unwrap_or("no state in reply").to_string()),
+        }
+    }
+
     /// One entity's live state ("on", "off", "unavailable", ...), straight from Home Assistant.
     pub fn get_state(&self, entity_id: &str) -> Result<String, String> {
         self.get_reading(entity_id).map(|r| r.0)
@@ -569,7 +592,7 @@ fn fmt_val(v: &Value) -> String {
     }
 }
 
-fn parse_iso_to_ist(iso: &str, with_time: bool) -> Option<String> {
+pub(crate) fn parse_iso_to_ist(iso: &str, with_time: bool) -> Option<String> {
     if iso.len() < 19 {
         return None;
     }
@@ -617,7 +640,7 @@ pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (y + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
-fn format_ist_datetime(unix_utc: i64, with_time: bool) -> String {
+pub(crate) fn format_ist_datetime(unix_utc: i64, with_time: bool) -> String {
     let ist = unix_utc + 19800; // +05:30 IST
     let days = ist.div_euclid(86400);
     let rem = ist.rem_euclid(86400);

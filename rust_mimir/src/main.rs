@@ -7,12 +7,14 @@
 mod agent;
 mod antigravity;
 mod audio;
+mod basics;
 mod battery;
 mod brain;
 mod calendar;
 mod checkup;
 mod desk;
 mod ear;
+mod facts;
 mod feel;
 mod files;
 mod ha;
@@ -41,6 +43,8 @@ mod screen;
 mod songs;
 mod spotify;
 mod speech;
+mod sums;
+mod talk;
 mod timer;
 mod uia;
 mod vosk;
@@ -182,33 +186,6 @@ pub struct AntigravityNotification {
     pub summary: String,
     pub question: String,
     pub details: String,
-}
-
-/// Remembers whether the door sensor's low battery was already spoken, so it is said once per low spell.
-#[derive(Default)]
-struct DoorBatteryWatch {
-    announced: bool,
-}
-
-impl DoorBatteryWatch {
-    /// `low` is binary_sensor.door_node_battery_low's state, `pct` the battery percentage.
-    fn evaluate(&mut self, low: &str, pct: &str) -> Option<String> {
-        match low {
-            "on" if !self.announced => {
-                self.announced = true;
-                let level = match pct.parse::<f64>() {
-                    Ok(p) => format!("{} percent", p.round() as i64),
-                    Err(_) => "under 20 percent".to_string(),
-                };
-                Some(format!("Heads up, lad: the door sensor's battery is down to {}. Charge it soon.", level))
-            }
-            "off" => {
-                self.announced = false;
-                None
-            }
-            _ => None, // already said, or unavailable / unknown: wait for a clear answer
-        }
-    }
 }
 
 struct SharedState {
@@ -964,16 +941,22 @@ fn background_sound(rec: &audio::Recording, wake: Option<(f32, f32, f32)>) -> Op
 }
 
 /// The same question once the words are known: while the PC plays, "So true. So true. You must go." is a chorus,
-/// unless the wake word stood far above the music (10 dB).
+/// unless the wake word stood far above the music (10 dB). After the key (no wake word), one order said again is his: a
+/// "Good night. Good night." got no answer on 25 Dec.
 fn sung(fits_pc: f32, wake: Option<(f32, f32, f32)>, words: &str) -> Option<String> {
-    let clear = wake.is_some_and(|(word, before, _)| word >= before * 3.2);
+    let clear = match wake {
+        Some((word, before, _)) => word >= before * 3.2,
+        None => crate::said::one_order_again(words),
+    };
     (fits_pc > 0.0 && !clear && crate::speech::says_it_twice(words))
         .then(|| "this PC was playing, and the words repeat like a chorus".to_string())
 }
 
 /// A timer that is up: the line on the phone, and the words Mimir says.
 fn timer_alert(t: &timer::Timer) -> (String, String) {
-    if t.is_reminder {
+    if t.label == timer::ALARM {
+        ("Your alarm".into(), "Your alarm, lad. It's time.".into())
+    } else if t.is_reminder {
         (format!("Reminder: {}", t.label), format!("Reminder: {}.", t.label))
     } else {
         (format!("Timer finished: {}", t.label), format!("Your {} timer is up!", t.label))
@@ -1365,18 +1348,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         format!("Mimir's state: {}. The microphone is {}. {}", doing, mic, timers)
     });
 
-    // Door sensor battery: Home Assistant decides "low" (under 20% and not on USB); say it once per low spell.
+    // Door sensor battery: nearly empty, down to the level he asked to be told at, or a new report he waits for
     let (door_tx, door_rx) = std::sync::mpsc::sync_channel::<String>(2);
     let door_stop = shared.clone();
     std::thread::spawn(move || {
-        let mut watch = DoorBatteryWatch::default();
         while !door_stop.stop.load(Ordering::Relaxed) {
-            if let Ok(low) = door_ha.get_state("binary_sensor.door_node_battery_low") {
-                let pct = door_ha.get_state(battery::SENSOR).unwrap_or_default();
-                // its own "nearly empty", or the level he asked to be told at
-                if let Some(msg) = watch.evaluate(&low, &pct).or_else(|| battery::due(&pct)) {
-                    let _ = door_tx.try_send(msg);
-                }
+            if let Some(msg) = battery::Reading::of(&door_ha).and_then(|r| battery::due(&r)) {
+                let _ = door_tx.try_send(msg);
             }
             for _ in 0..300 {
                 if door_stop.stop.load(Ordering::Relaxed) {
@@ -3119,30 +3097,25 @@ mod idle_checkin_tests {
 }
 
 #[cfg(test)]
-mod door_battery_tests {
-    use super::DoorBatteryWatch;
-
-    #[test]
-    fn says_it_once_per_low_spell() {
-        let mut w = DoorBatteryWatch::default();
-        assert_eq!(w.evaluate("off", "85"), None);
-        let first = w.evaluate("on", "18").unwrap();
-        assert!(first.contains("18 percent"), "{}", first);
-        assert_eq!(w.evaluate("on", "17"), None);
-        assert_eq!(w.evaluate("unavailable", ""), None);
-        assert_eq!(w.evaluate("on", "16"), None);
-        assert_eq!(w.evaluate("off", "100"), None);
-        assert!(w.evaluate("on", "19.4").unwrap().contains("19 percent"));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::audio::record_command_raw;
     use super::brain::{detect_goodnight_intent, strip_wake_prefix};
     use super::*;
 
     static VOSK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_chorus_and_an_order_said_again() {
+        let quiet_wake = Some((0.02, 0.015, 0.001));
+        // the PC plays, and nothing says it was him
+        assert!(sung(0.3, None, "So true. So true. You must go.").is_some());
+        assert!(sung(0.3, quiet_wake, "Good night. Good night.").is_some());
+        // after the key, and with a wake word far above the music
+        assert!(sung(0.3, None, "Good night. Good night.").is_none());
+        assert!(sung(0.3, None, "Pause it. Pause it.").is_none());
+        assert!(sung(0.3, Some((0.09, 0.015, 0.001)), "Good night. Good night.").is_none());
+        assert!(sung(0.0, None, "So true. So true.").is_none());
+    }
 
     /// The voice server answers a moment after its start: that long an alert waits, and no longer than it has to.
     #[test]
