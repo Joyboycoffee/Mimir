@@ -183,8 +183,13 @@ fn replay_wav_diag() {
     let paths = std::env::var("MIMIR_REPLAY_WAV").unwrap_or_default();
     let verbose = std::env::var("MIMIR_REPLAY_VERBOSE").is_ok();
     let shift: usize = std::env::var("MIMIR_REPLAY_SHIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut kws = NeuralWakeSpotter::load_default(&base).expect("kws");
+    // Another head than the one in assets, with the rules as they are
+    let mut kws = match std::env::var("MIMIR_REPLAY_HEAD") {
+        Ok(p) => other_head(&base, &p),
+        Err(_) => NeuralWakeSpotter::load_default(&base).expect("kws"),
+    };
     let mut old_kws = std::env::var("MIMIR_REPLAY_OLD_HEAD").ok().map(|p| other_head(&base, &p));
+    let new_only = std::env::var("MIMIR_REPLAY_NEW_ONLY").is_ok();
     let mut vosk = std::env::var("MIMIR_REPLAY_VOSK")
         .ok()
         .map(|_| crate::vosk::VoskWakeSpotter::new(&base, &base.join("models\\vosk-model-small-en-in-0.4")).expect("vosk"));
@@ -197,6 +202,9 @@ fn replay_wav_diag() {
         let chunks: Vec<Vec<f32>> = x.chunks_exact(1280).map(|c| c.to_vec()).collect();
         println!("== {} ({} Hz, {:.1}s)", path, sr, x.len() as f32 / 16000.0);
         for new_rules in [false, true] {
+            if new_only && !new_rules {
+                continue;
+            }
             let k = if new_rules { &mut kws } else { old_kws.as_mut().unwrap_or(&mut kws) };
             let (t, fires) = replay(k, &chunks, new_rules, verbose, vosk.as_mut());
             let tag = if new_rules { "new" } else { "old" };
